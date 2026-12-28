@@ -1,0 +1,625 @@
+"""Webhook event processor with decision logic."""
+
+import asyncio
+import logging
+import os
+from typing import Any, Optional
+
+from .config import config
+from .state import state_manager, log_decision, add_to_whisper_queue
+from .clients import RadarrClient, SonarrClient, BazarrClient
+from .clients.bazarr import bazarr_internal_id
+from .ffprobe import (
+    has_portuguese_audio,
+    has_acceptable_embedded_subtitles,
+    check_webhook_mediainfo_audio,
+    check_webhook_mediainfo_subtitles,
+)
+from .paths import resolve_media_path
+
+logger = logging.getLogger(__name__)
+
+
+class EventQueue:
+    def __init__(self):
+        self._queue: Optional[asyncio.Queue] = None
+        self._processing = False
+        self._stop_event: Optional[asyncio.Event] = None
+
+    def _ensure_queue(self) -> asyncio.Queue:
+        if self._queue is None:
+            self._queue = asyncio.Queue()
+        return self._queue
+    
+    async def enqueue(self, event: dict[str, Any]) -> None:
+        await self._ensure_queue().put(event)
+    
+    @property
+    def depth(self) -> int:
+        if self._queue is None:
+            return 0
+        return self._queue.qsize()
+    
+    async def process_loop(self) -> None:
+        self._queue = asyncio.Queue()
+        self._processing = True
+        self._stop_event = asyncio.Event()
+        while self._processing:
+            get_task = asyncio.create_task(self._queue.get())
+            stop_task = asyncio.create_task(self._stop_event.wait())
+            done, pending = await asyncio.wait(
+                {get_task, stop_task},
+                return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in pending:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            if stop_task in done:
+                break
+            event = get_task.result()
+            try:
+                await process_event(event)
+            except Exception as e:
+                logger.exception(f"Error processing event: {e}")
+            finally:
+                self._queue.task_done()
+        self._queue = None
+        self._stop_event = None
+    
+    async def stop(self) -> None:
+        self._processing = False
+        if self._stop_event is not None:
+            self._stop_event.set()
+
+
+event_queue = EventQueue()
+
+
+async def process_event(event: dict[str, Any]) -> None:
+    """Process a single webhook event."""
+    event_type = event.get("eventType", "")
+    source = event.get("source", "unknown")
+    
+    logger.info(f"Processing {source} event: {event_type}")
+    
+    if source == "radarr":
+        await process_radarr_event(event)
+    elif source == "sonarr":
+        await process_sonarr_event(event)
+    else:
+        logger.warning(f"Unknown event source: {source}")
+
+
+def _split_tags(raw_tags: Any) -> tuple[list[int], list[str]]:
+    ids: list[int] = []
+    labels: list[str] = []
+    for tag in raw_tags or []:
+        if isinstance(tag, int):
+            ids.append(tag)
+        elif isinstance(tag, str) and tag.isdigit():
+            ids.append(int(tag))
+        elif isinstance(tag, str):
+            labels.append(tag.lower())
+        elif isinstance(tag, dict):
+            if tag.get("id") is not None:
+                ids.append(int(tag["id"]))
+            if tag.get("label"):
+                labels.append(str(tag["label"]).lower())
+    return ids, labels
+
+
+async def _resolve_tag_labels(client, api_tags: Any, webhook_tags: Any) -> list[str]:
+    api_ids, api_labels = _split_tags(api_tags)
+    webhook_ids, webhook_labels = _split_tags(webhook_tags)
+    labels = list({*api_labels, *webhook_labels})
+    ids = list({*api_ids, *webhook_ids})
+    if ids:
+        labels.extend(await client.get_tag_labels(ids))
+    return [label for label in labels if label]
+
+
+def _has_excluded_tag(tag_labels: list[str]) -> bool:
+    excluded = {tag.strip() for tag in config.excluded_tags if tag.strip()}
+    return any(tag in excluded for tag in tag_labels)
+
+
+async def _inspect_media(file_path: str, media_info: dict) -> tuple[bool, bool, list]:
+    """Return (portuguese_audio, embedded_subs, subtitle_details)."""
+    resolved = resolve_media_path(file_path) if file_path else ""
+    file_available = bool(resolved and os.path.exists(resolved))
+
+    if file_available:
+        portuguese = await has_portuguese_audio(resolved)
+        has_subs, details = await has_acceptable_embedded_subtitles(resolved)
+        return portuguese, has_subs, details
+
+    portuguese = check_webhook_mediainfo_audio(media_info) if media_info else False
+    has_subs = False
+    details: list = []
+    if media_info:
+        has_subs, langs = check_webhook_mediainfo_subtitles(media_info)
+        details = [{"language": lang} for lang in langs]
+    return portuguese, has_subs, details
+
+
+async def _poll_bazarr_movie(bazarr: BazarrClient, radarr_id: int) -> Optional[dict]:
+    wait = config.bazarr_sync_wait_seconds
+    if wait:
+        logger.info(f"Waiting {wait}s for Bazarr sync...")
+        await asyncio.sleep(wait)
+    for attempt in range(5):
+        await bazarr.sync_movies()
+        movie = await bazarr.get_movie_by_radarr_id(radarr_id)
+        if movie:
+            return movie
+        if attempt < 4:
+            await asyncio.sleep(2 if wait else 0)
+    return None
+
+
+async def _poll_bazarr_episode(
+    bazarr: BazarrClient,
+    sonarr_episode_id: int,
+    sonarr_series_id: int = None
+) -> Optional[dict]:
+    wait = config.bazarr_sync_wait_seconds
+    if wait:
+        logger.info(f"Waiting {wait}s for Bazarr sync...")
+        await asyncio.sleep(wait)
+    for attempt in range(5):
+        await bazarr.sync_series()
+        episode = await bazarr.get_episode_by_sonarr_id(sonarr_episode_id, sonarr_series_id)
+        if episode:
+            return episode
+        if attempt < 4:
+            await asyncio.sleep(2 if wait else 0)
+    return None
+
+
+async def process_radarr_event(event: dict[str, Any]) -> None:
+    """Process a Radarr webhook event."""
+    radarr = RadarrClient()
+    bazarr = BazarrClient()
+    
+    try:
+        movie = event.get("movie", {})
+        movie_id = movie.get("id")
+        movie_title = movie.get("title", "Unknown")
+        movie_file = event.get("movieFile", {}) or {}
+        movie_file_id = movie_file.get("id")
+        file_path = movie_file.get("path", "")
+        release = event.get("release") or {}
+        release_title = release.get("releaseTitle") or movie_file.get("sceneName", "")
+        download_id = event.get("downloadId") or release.get("downloadId") or ""
+        
+        if not movie_id:
+            logger.warning("Missing movie ID in event")
+            return
+        
+        resolved_path = resolve_media_path(file_path) if file_path else ""
+        movie_data = await radarr.get_movie(movie_id)
+        tag_labels = await _resolve_tag_labels(
+            radarr, movie_data.get("tags", []), movie.get("tags", [])
+        )
+        
+        if _has_excluded_tag(tag_labels):
+            await log_decision({
+                "action": "skip",
+                "reason": "excluded_tag",
+                "media_type": "movie",
+                "movie_id": movie_id,
+                "title": movie_title,
+                "tags": tag_labels
+            })
+            logger.info(f"Skipping movie '{movie_title}' - has excluded tag")
+            return
+        
+        if not movie_data.get("monitored", True):
+            await log_decision({
+                "action": "skip",
+                "reason": "unmonitored",
+                "media_type": "movie",
+                "movie_id": movie_id,
+                "title": movie_title
+            })
+            logger.info(f"Skipping movie '{movie_title}' - unmonitored")
+            return
+        
+        media_info = movie_file.get("mediaInfo", {}) or {}
+        has_pt_audio, has_embedded_subs, embedded_subs = await _inspect_media(file_path, media_info)
+        
+        if has_pt_audio:
+            await log_decision({
+                "action": "keep",
+                "reason": "portuguese_audio",
+                "media_type": "movie",
+                "movie_id": movie_id,
+                "title": movie_title
+            })
+            logger.info(f"Keeping movie '{movie_title}' - has Portuguese audio")
+            return
+        
+        if has_embedded_subs:
+            await log_decision({
+                "action": "keep",
+                "reason": "embedded_subtitles",
+                "media_type": "movie",
+                "movie_id": movie_id,
+                "title": movie_title,
+                "subtitles": embedded_subs
+            })
+            logger.info(f"Keeping movie '{movie_title}' - has embedded subtitles")
+            return
+        
+        bazarr_movie = await _poll_bazarr_movie(bazarr, movie_id)
+        if bazarr_movie:
+            internal_id = bazarr_internal_id(bazarr_movie, "radarrId")
+            providers = await bazarr.get_movie_providers(internal_id)
+            best_match = find_best_provider_match(providers, config.min_score_movie, is_movie=True)
+            if best_match:
+                await log_decision({
+                    "action": "keep",
+                    "reason": "bazarr_provider_available",
+                    "media_type": "movie",
+                    "movie_id": movie_id,
+                    "title": movie_title,
+                    "provider": best_match
+                })
+                logger.info(f"Keeping movie '{movie_title}' - Bazarr provider available: {best_match}")
+                return
+        
+        retry_count = await state_manager.get_retry_count("movie", movie_id)
+        
+        if retry_count >= config.max_retries:
+            await state_manager.mark_whisper_fallback("movie", movie_id)
+            await add_to_whisper_queue({
+                "media_type": "movie",
+                "movie_id": movie_id,
+                "title": movie_title,
+                "file_path": resolved_path
+            })
+            await log_decision({
+                "action": "whisper_fallback",
+                "reason": "max_retries_reached",
+                "media_type": "movie",
+                "movie_id": movie_id,
+                "title": movie_title,
+                "attempts": retry_count
+            })
+            logger.info(f"Movie '{movie_title}' added to Whisper queue after {retry_count} retries")
+            return
+        
+        if config.dry_run:
+            await state_manager.increment_retry("movie", movie_id, release_title, download_id)
+            await log_decision({
+                "action": "reject_dry_run",
+                "reason": "no_subtitles",
+                "media_type": "movie",
+                "movie_id": movie_id,
+                "title": movie_title,
+                "release": release_title,
+                "attempt": retry_count + 1
+            })
+            logger.info(f"[DRY RUN] Would reject movie '{movie_title}' - no subtitles found")
+            return
+        
+        grab_history_id = await radarr.find_grab_history_id(movie_id, download_id, release_title)
+        if grab_history_id:
+            await radarr.mark_failed(grab_history_id)
+            logger.info("Marked release as failed in Radarr history")
+        
+        if movie_file_id:
+            await radarr.delete_movie_file(movie_file_id)
+            logger.info("Deleted movie file from Radarr")
+        
+        await radarr.search_movie(movie_id)
+        logger.info("Triggered new search for movie")
+        
+        await state_manager.increment_retry("movie", movie_id, release_title, download_id)
+        await log_decision({
+            "action": "reject",
+            "reason": "no_subtitles",
+            "media_type": "movie",
+            "movie_id": movie_id,
+            "title": movie_title,
+            "release": release_title,
+            "attempt": retry_count + 1
+        })
+        logger.info(f"Rejected movie '{movie_title}' - no subtitles found, attempt {retry_count + 1}")
+        
+    finally:
+        await radarr.close()
+        await bazarr.close()
+
+
+async def process_sonarr_event(event: dict[str, Any]) -> None:
+    """Process a Sonarr webhook event."""
+    sonarr = SonarrClient()
+    bazarr = BazarrClient()
+    
+    try:
+        series = event.get("series", {})
+        series_id = series.get("id")
+        series_title = series.get("title", "Unknown")
+        
+        if not series_id:
+            logger.warning("Missing series ID in event")
+            return
+        
+        series_data = await sonarr.get_series(series_id)
+        series_type = (
+            series.get("seriesType")
+            or series.get("type")
+            or series_data.get("seriesType")
+            or series_data.get("type")
+            or ""
+        ).lower()
+        
+        tag_labels = await _resolve_tag_labels(
+            sonarr, series_data.get("tags", []), series.get("tags", [])
+        )
+        
+        if series_type == "anime" or _has_excluded_tag(tag_labels):
+            await log_decision({
+                "action": "skip",
+                "reason": "anime_or_excluded_tag",
+                "media_type": "series",
+                "series_id": series_id,
+                "title": series_title,
+                "series_type": series_type,
+                "tags": tag_labels
+            })
+            logger.info(f"Skipping series '{series_title}' - anime or has excluded tag")
+            return
+        
+        episodes = event.get("episodes", [])
+        if not episodes:
+            logger.warning("No episodes in Sonarr event")
+            return
+
+        monitored_episodes = []
+        for ep in episodes:
+            episode_id = ep.get("id")
+            if not episode_id:
+                continue
+            episode_data = await sonarr.get_episode(episode_id)
+            season = ep.get("seasonNumber", 0)
+            ep_num = ep.get("episodeNumber", 0)
+            ep_desc = f"{series_title} S{season:02d}E{ep_num:02d}"
+            if not episode_data.get("monitored", True):
+                await log_decision({
+                    "action": "skip",
+                    "reason": "unmonitored",
+                    "media_type": "episode",
+                    "episode_id": episode_id,
+                    "title": ep_desc
+                })
+                logger.info(f"Skipping episode '{ep_desc}' - unmonitored")
+                continue
+            monitored_episodes.append(ep)
+
+        if not monitored_episodes:
+            return
+
+        episode_file = event.get("episodeFile", {}) or {}
+        episode_file_id = episode_file.get("id")
+        file_path = episode_file.get("path", "")
+        release = event.get("release") or {}
+        release_title = release.get("releaseTitle") or episode_file.get("sceneName", "")
+        download_id = event.get("downloadId") or release.get("downloadId") or ""
+        resolved_path = resolve_media_path(file_path) if file_path else ""
+        media_info = episode_file.get("mediaInfo", {}) or {}
+
+        first = monitored_episodes[0]
+        first_desc = (
+            f"{series_title} S{first.get('seasonNumber', 0):02d}E{first.get('episodeNumber', 0):02d}"
+        )
+        retry_type = "episodefile" if episode_file_id else "episode"
+        retry_id = episode_file_id or first.get("id")
+
+        has_pt_audio, has_embedded_subs, embedded_subs = await _inspect_media(file_path, media_info)
+
+        if has_pt_audio:
+            await log_decision({
+                "action": "keep",
+                "reason": "portuguese_audio",
+                "media_type": "episode",
+                "episode_id": first.get("id"),
+                "episode_file_id": episode_file_id,
+                "title": first_desc
+            })
+            logger.info(f"Keeping '{first_desc}' - has Portuguese audio")
+            return
+
+        if has_embedded_subs:
+            await log_decision({
+                "action": "keep",
+                "reason": "embedded_subtitles",
+                "media_type": "episode",
+                "episode_id": first.get("id"),
+                "episode_file_id": episode_file_id,
+                "title": first_desc,
+                "subtitles": embedded_subs
+            })
+            logger.info(f"Keeping '{first_desc}' - has embedded subtitles")
+            return
+
+        for ep in monitored_episodes:
+            bazarr_episode = await _poll_bazarr_episode(bazarr, ep.get("id"), series_id)
+            if not bazarr_episode:
+                continue
+            internal_id = bazarr_internal_id(bazarr_episode, "sonarrEpisodeId")
+            providers = await bazarr.get_episode_providers(internal_id)
+            best_match = find_best_provider_match(providers, config.min_score_episode, is_movie=False)
+            if best_match:
+                await log_decision({
+                    "action": "keep",
+                    "reason": "bazarr_provider_available",
+                    "media_type": "episode",
+                    "episode_id": ep.get("id"),
+                    "title": first_desc,
+                    "provider": best_match
+                })
+                logger.info(f"Keeping '{first_desc}' - Bazarr provider available: {best_match}")
+                return
+
+        retry_count = await state_manager.get_retry_count(retry_type, retry_id)
+        if retry_count >= config.max_retries:
+            await state_manager.mark_whisper_fallback(retry_type, retry_id)
+            await add_to_whisper_queue({
+                "media_type": "episode",
+                "episode_id": first.get("id"),
+                "episode_file_id": episode_file_id,
+                "title": first_desc,
+                "file_path": resolved_path
+            })
+            await log_decision({
+                "action": "whisper_fallback",
+                "reason": "max_retries_reached",
+                "media_type": "episode",
+                "episode_id": first.get("id"),
+                "title": first_desc,
+                "attempts": retry_count
+            })
+            logger.info(f"'{first_desc}' added to Whisper queue after {retry_count} retries")
+            return
+
+        if config.dry_run:
+            await state_manager.increment_retry(retry_type, retry_id, release_title, download_id)
+            await log_decision({
+                "action": "reject_dry_run",
+                "reason": "no_subtitles",
+                "media_type": "episode",
+                "episode_id": first.get("id"),
+                "title": first_desc,
+                "release": release_title,
+                "attempt": retry_count + 1
+            })
+            logger.info(f"[DRY RUN] Would reject '{first_desc}' - no subtitles found")
+            return
+
+        grab_history_id = await sonarr.find_grab_history_id(first.get("id"), download_id, release_title)
+        if grab_history_id:
+            await sonarr.mark_failed(grab_history_id)
+            logger.info("Marked release as failed in Sonarr history")
+
+        if episode_file_id:
+            await sonarr.delete_episode_file(episode_file_id)
+            logger.info("Deleted episode file from Sonarr")
+
+        episode_ids = [ep.get("id") for ep in monitored_episodes if ep.get("id")]
+        await sonarr.search_episode(episode_ids)
+        logger.info("Triggered new search for episode")
+
+        await state_manager.increment_retry(retry_type, retry_id, release_title, download_id)
+        await log_decision({
+            "action": "reject",
+            "reason": "no_subtitles",
+            "media_type": "episode",
+            "episode_id": first.get("id"),
+            "title": first_desc,
+            "release": release_title,
+            "attempt": retry_count + 1
+        })
+        logger.info(f"Rejected '{first_desc}' - no subtitles found, attempt {retry_count + 1}")
+        
+    finally:
+        await sonarr.close()
+        await bazarr.close()
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes"}
+    return bool(value)
+
+
+def _language_tokens(match: dict) -> set[str]:
+    tokens: set[str] = set()
+    language = match.get("language", "")
+    if isinstance(language, dict):
+        for key in ("code2", "code3", "name", "language"):
+            if language.get(key):
+                tokens.add(str(language[key]).lower())
+    elif language:
+        tokens.add(str(language).lower())
+    for key in ("code2", "code3", "lang"):
+        if match.get(key):
+            tokens.add(str(match[key]).lower())
+    return tokens
+
+
+def _iter_provider_candidates(providers: list) -> list[tuple[str, dict]]:
+    candidates: list[tuple[str, dict]] = []
+    if isinstance(providers, dict):
+        providers = providers.get("data", [])
+    if not isinstance(providers, list):
+        return candidates
+
+    for item in providers:
+        if not isinstance(item, dict):
+            continue
+        provider_name = str(item.get("provider", "")).lower()
+        nested = item.get("matches", item.get("subtitles"))
+        if isinstance(nested, list) and nested and isinstance(nested[0], dict):
+            for match in nested:
+                candidates.append((provider_name or str(match.get("provider", "")).lower(), match))
+        else:
+            candidates.append((provider_name, item))
+    return candidates
+
+
+def find_best_provider_match(
+    providers: list[dict],
+    min_score: int,
+    is_movie: bool = True
+) -> Optional[dict]:
+    """Find the best matching subtitle from providers, excluding whisperai and forced."""
+    best_match = None
+    best_score = 0
+    acceptable = {"english", "portuguese", "en", "eng", "pt", "por", "pb", "pob", "pt-br"}
+    
+    for provider_name, match in _iter_provider_candidates(providers):
+        if "whisper" in provider_name:
+            continue
+        
+        title = str(match.get("release", match.get("release_info", match.get("title", "")))).lower()
+        if _as_bool(match.get("forced", False)) or "forced" in title:
+            continue
+        
+        tokens = _language_tokens(match)
+        if not tokens.intersection(acceptable):
+            continue
+        
+        score = match.get("score", match.get("score_without_hash", 0))
+        if isinstance(score, str):
+            try:
+                score = int(score.replace("%", ""))
+            except ValueError:
+                score = 0
+        try:
+            score = int(score)
+        except (TypeError, ValueError):
+            score = 0
+        
+        if score >= min_score and score > best_score:
+            best_score = score
+            language = next(iter(tokens), "")
+            release = match.get("release") or match.get("title") or ""
+            if not release and isinstance(match.get("release_info"), list):
+                release = " ".join(str(part) for part in match["release_info"])
+            best_match = {
+                "provider": provider_name,
+                "language": language,
+                "score": score,
+                "release": release
+            }
+    
+    return best_match
