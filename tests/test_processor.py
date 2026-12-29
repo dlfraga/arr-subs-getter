@@ -362,6 +362,7 @@ class TestRadarrProcessing:
             
             mock_state = AsyncMock()
             mock_state.get_retry_count.return_value = 0
+            mock_state.get_rejected_titles.return_value = []
             
             with patch("src.processor.RadarrClient", return_value=mock_radarr), \
                  patch("src.processor.BazarrClient", return_value=mock_bazarr), \
@@ -1136,3 +1137,133 @@ class TestSafeRejectPath:
         mock_sonarr.set_episodes_monitored.assert_awaited_with([200], True)
         mock_sonarr.grab_release.assert_awaited_with("ep-guid", 4)
         mock_sonarr.search_episode.assert_not_called()
+
+
+def _cutoff_release(
+    title="Other.Movie.2024.1080p.WEB.x264",
+    guid="cutoff-guid",
+    indexer_id=7,
+    indexer="NinjaCentral",
+    rejections=None,
+):
+    return {
+        "title": title,
+        "guid": guid,
+        "indexerId": indexer_id,
+        "indexer": indexer,
+        "approved": False,
+        "rejected": True,
+        "customFormatScore": 50,
+        "qualityWeight": 40,
+        "rejections": rejections if rejections is not None else [
+            "Existing file meets cutoff: WEB 1080p [EN]"
+        ],
+    }
+
+
+class TestUsableAlternatives:
+    def test_cutoff_only_rejection_counts_as_usable(self):
+        from src.processor import pick_best_alternative
+
+        chosen = pick_best_alternative(
+            [_cutoff_release()],
+            "Broken.Lance.2024.1080p.WEB.H264-Altansar",
+        )
+        assert chosen is not None
+        assert chosen["guid"] == "cutoff-guid"
+
+    def test_cutoff_rejection_object_counts_as_usable(self):
+        from src.processor import pick_best_alternative
+
+        chosen = pick_best_alternative(
+            [_cutoff_release(rejections=[{"reason": "Existing file meets cutoff: WEB 1080p [EN]"}])],
+            "Broken.Lance.2024.1080p.WEB.H264-Altansar",
+        )
+        assert chosen is not None
+
+    def test_cutoff_plus_another_rejection_does_not_count(self):
+        from src.processor import pick_best_alternative
+
+        chosen = pick_best_alternative(
+            [_cutoff_release(rejections=[
+                "Existing file meets cutoff: WEB 1080p [EN]",
+                "Release is blocklisted",
+            ])],
+            "Broken.Lance.2024.1080p.WEB.H264-Altansar",
+        )
+        assert chosen is None
+
+    def test_av1_custom_format_minimum_rejection_does_not_count(self):
+        from src.processor import pick_best_alternative
+
+        chosen = pick_best_alternative(
+            [_cutoff_release(rejections=[
+                "Custom Formats AV1 have score -10000 below Movie's profile minimum 0"
+            ])],
+            "Broken.Lance.2024.1080p.WEB.H264-Altansar",
+        )
+        assert chosen is None
+
+    def test_same_title_from_different_indexer_is_excluded(self):
+        from src.processor import pick_best_alternative
+
+        chosen = pick_best_alternative(
+            [
+                _cutoff_release(
+                    title="Broken.Lance.2024.1080p.WEB.H264-Altansar",
+                    guid="ninja-guid",
+                    indexer="NinjaCentral",
+                    rejections=["Existing file meets cutoff: WEB 1080p [EN]"],
+                ),
+                _cutoff_release(
+                    title="Broken.Lance.2024.1080p.WEB.H264-GROUP",
+                    guid="other-guid",
+                    indexer="DrunkenSlug",
+                ),
+            ],
+            "Broken.Lance.2024.1080p.WEB.H264-Altansar",
+        )
+        assert chosen is not None
+        assert chosen["guid"] == "other-guid"
+
+    def test_previously_rejected_title_is_excluded(self):
+        from src.processor import pick_best_alternative
+
+        chosen = pick_best_alternative(
+            [
+                _cutoff_release(
+                    title="Broken.Lance.2024.1080p.WEB.H264-Altansar",
+                    guid="ninja-guid",
+                    indexer="NinjaCentral",
+                )
+            ],
+            "Some.Other.Current.Release",
+            rejected_titles=["broken.lance.2024.1080p.web.h264-altansar"],
+        )
+        assert chosen is None
+
+    def test_sonarr_cutoff_only_rejection_counts_as_usable(self):
+        from src.processor import pick_best_alternative
+
+        chosen = pick_best_alternative(
+            [_cutoff_release(
+                title="Test.Series.S01E05.1080p.BluRay.x264",
+                guid="sonarr-guid",
+                rejections=["Existing file meets cutoff: WEB 1080p"],
+            )],
+            "Test.Series.S01E05.1080p.WEB.x264",
+        )
+        assert chosen is not None
+        assert chosen["guid"] == "sonarr-guid"
+
+    def test_sonarr_custom_format_minimum_rejection_does_not_count(self):
+        from src.processor import pick_best_alternative
+
+        chosen = pick_best_alternative(
+            [_cutoff_release(
+                title="Test.Series.S01E05.1080p.AV1",
+                rejections=["Custom Formats AV1 have score -10000 below Series profile minimum 0"],
+            )],
+            "Test.Series.S01E05.1080p.WEB.x264",
+        )
+        assert chosen is None

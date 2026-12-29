@@ -73,6 +73,28 @@ class TestStateManager:
         assert state["rejected_releases"][0]["title"] == "Release.Title.1080p"
         assert state["rejected_releases"][0]["download_id"] == "dl123"
 
+    @pytest.mark.asyncio
+    async def test_old_state_file_loads(self, temp_config_dir):
+        state_path = os.path.join(temp_config_dir, "state.json")
+        with open(state_path, "w") as f:
+            json.dump({
+                "movie:123": {
+                    "attempts": 1,
+                    "whisper_fallback": False,
+                }
+            }, f)
+
+        manager = StateManager(config_path=temp_config_dir)
+        await manager.load()
+        assert await manager.get_retry_count("movie", 123) == 1
+        assert await manager.get_rejected_titles("movie", 123) == []
+
+        await manager.increment_retry("movie", 123, "Broken.Lance.2024.1080p.WEB.H264-Altansar", "dl-old")
+        assert await manager.get_retry_count("movie", 123) == 2
+        assert await manager.get_rejected_titles("movie", 123) == [
+            "Broken.Lance.2024.1080p.WEB.H264-Altansar"
+        ]
+
 
 class TestLogDecision:
     @pytest.mark.asyncio
