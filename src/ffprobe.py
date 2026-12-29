@@ -7,7 +7,10 @@ import re
 from typing import Any
 
 
-PORTUGUESE_CODES = {"por", "pt", "pt-br", "pt_br", "pb", "pob", "portuguese", "brazilian"}
+PORTUGUESE_CODES = {
+    "por", "pt", "pt-br", "pt_br", "pt-pt", "pt_pt",
+    "pb", "pob", "portuguese", "brazilian",
+}
 ENGLISH_CODES = {"en", "eng", "english"}
 ACCEPTABLE_LANGUAGES = PORTUGUESE_CODES | ENGLISH_CODES
 
@@ -72,6 +75,22 @@ def is_portuguese_audio(lang: str) -> bool:
     return any(token in PORTUGUESE_CODES for token in split_languages(normalized))
 
 
+def classify_subtitle_language(lang: str) -> str:
+    """Map a subtitle language tag to en, pt-BR, or empty."""
+    tokens = split_languages(lang) or [normalize_language(lang)]
+    for token in tokens:
+        normalized = token.replace("_", "-")
+        if token in ENGLISH_CODES or normalized in ENGLISH_CODES:
+            return "en"
+        if (
+            token in PORTUGUESE_CODES
+            or normalized in PORTUGUESE_CODES
+            or normalized.startswith("pt")
+        ):
+            return "pt-BR"
+    return ""
+
+
 async def has_portuguese_audio(file_path: str) -> bool:
     """Check if file has Portuguese audio track."""
     probe_data = await run_ffprobe(file_path)
@@ -112,15 +131,47 @@ async def has_acceptable_embedded_subtitles(file_path: str) -> tuple[bool, list[
         if is_forced:
             continue
         
-        if is_acceptable_language(lang):
+        classified = classify_subtitle_language(lang)
+        if classified or is_acceptable_language(lang):
             matching_subs.append({
                 "index": stream.get("index"),
                 "language": lang,
+                "classified": classified,
                 "title": tags.get("title", ""),
                 "codec": stream.get("codec_name", "")
             })
     
     return len(matching_subs) > 0, matching_subs
+
+
+def embedded_coverage_from_tracks(tracks: list[dict]) -> dict[str, dict]:
+    """Return the first embedded track covering each required language."""
+    coverage: dict[str, dict] = {}
+    for track in tracks:
+        classified = track.get("classified") or classify_subtitle_language(track.get("language", ""))
+        if classified and classified not in coverage:
+            coverage[classified] = {
+                "source": "embedded",
+                "index": track.get("index"),
+                "codec": track.get("codec", ""),
+                "language": track.get("language", ""),
+            }
+    return coverage
+
+
+def embedded_coverage_from_mediainfo(media_info: dict) -> dict[str, dict]:
+    coverage: dict[str, dict] = {}
+    _, langs = check_webhook_mediainfo_subtitles(media_info or {})
+    for lang in langs:
+        classified = classify_subtitle_language(lang)
+        if classified and classified not in coverage:
+            coverage[classified] = {
+                "source": "embedded",
+                "index": None,
+                "codec": "",
+                "language": lang,
+            }
+    return coverage
 
 
 def check_webhook_mediainfo_audio(media_info: dict) -> bool:

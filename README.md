@@ -1,14 +1,16 @@
 # arr-subs-getter
 
-A lightweight, production-ready Python webhook service for Unraid that validates subtitles on newly imported Radarr and Sonarr media. It automatically rejects and blocklists releases without acceptable subtitles (up to a configurable retry cap), then falls back to local Whisper processing.
+A lightweight, production-ready Python webhook service for Unraid that validates subtitles on newly imported Radarr and Sonarr media. By default it requires both English and PT-BR coverage, rejects and blocklists incomplete releases up to a configurable retry cap, then either falls back to local Whisper processing or keeps an English-covered release so Bazarr can translate PT-BR.
 
 ## Features
 
 - **Webhook receiver** for Radarr v7 and Sonarr v4 (`On Import` / `On Upgrade` events)
-- **Embedded subtitle detection** via `ffprobe` (English and Portuguese, non-forced)
-- **Bazarr+ v2.8.2 provider integration** to check available subtitles before rejecting
+- **Embedded subtitle detection** via `ffprobe` (English and Portuguese, including `pt-PT`, non-forced)
+- **Per-language coverage** for English and PT-BR, evaluated independently
+- **Bazarr+ v2.8.2 provider integration** only for languages not already covered by embedded tracks
 - **Automatic reject/blocklist/re-search** workflow with configurable retry cap
-- **Whisper fallback queue** for items that exhaust retries
+- **Whisper fallback queue** when English is still missing after retries
+- **PT-BR translation keep** when English is covered, PT-BR is not, and retries are exhausted
 - **Skip rules** for anime, excluded tags, Portuguese audio, and unmonitored items
 - **Dry-run mode** for testing without modifications
 - **Multi-episode Sonarr webhook support**
@@ -68,6 +70,8 @@ services:
       # - MIN_SCORE_MOVIE=80
       # - MIN_SCORE_EPISODE=90
       # - EXCLUDED_TAGS=anime,foreign
+      # - REQUIRED_LANGUAGES=en,pt-BR
+      # - REQUIRE_ALL_LANGUAGES=true
     restart: unless-stopped
 ```
 
@@ -90,6 +94,8 @@ services:
 | `MIN_SCORE_EPISODE` | `90` | Minimum Bazarr provider score for episodes |
 | `BAZARR_SYNC_WAIT_SECONDS` | `10` | Seconds to wait for Bazarr to index new media |
 | `EXCLUDED_TAGS` | `anime` | Comma-separated tags to skip (case-insensitive) |
+| `REQUIRED_LANGUAGES` | `en,pt-BR` | Comma-separated languages that must be covered |
+| `REQUIRE_ALL_LANGUAGES` | `true` | Require every language in `REQUIRED_LANGUAGES`. Set `false` to keep a release when any required language is present |
 | `PUID` | `99` | User ID for file permissions |
 | `PGID` | `100` | Group ID for file permissions |
 | `UMASK` | `022` | File permission mask |
@@ -143,20 +149,32 @@ For each imported movie or episode:
 
 2. **Step A - Embedded subtitles**:
    - Run `ffprobe` on the media file
-   - If non-forced English or Portuguese subtitles exist → **KEEP**
+   - English is covered by a non-forced English track (text or image-based)
+   - PT-BR is covered by a non-forced Portuguese track (`por`, `pt`, `pob`, `pt-BR`, Brazilian, or Iberian `pt-PT`)
+   - If every required language is already embedded → **KEEP** (Bazarr is not queried)
 
 3. **Step B - Bazarr+ providers**:
+   - Query Bazarr only for languages still missing after Step A
    - Wait for Bazarr to sync the new item
    - Query provider results (excluding `whisperai` and forced subs)
-   - If a subtitle meets the minimum score threshold → **KEEP**
+   - A language is covered when a candidate for that language meets the minimum score threshold
+   - If every required language is covered → **KEEP**
 
 4. **Step C - Reject with retry cap**:
-   - If `attempts < MAX_RETRIES`:
+   - Retry state is stored per movie id or episode id
+   - If English is not covered and `attempts < MAX_RETRIES`:
      - Mark release as failed/blocklist
      - Delete imported file
      - Trigger new search
-   - If `attempts >= MAX_RETRIES`:
+   - If English is not covered and `attempts >= MAX_RETRIES`:
      - **KEEP** file, mark for Whisper fallback
+   - If English is covered but PT-BR is not and `attempts < MAX_RETRIES`:
+     - Same blocklist/re-search path, looking for a release that also has PT-BR
+   - If English is covered but PT-BR is not and `attempts >= MAX_RETRIES`:
+     - **KEEP** the release with reason `keep_pt_br_via_translation` so Bazarr can translate PT-BR from English
+     - Do not queue Whisper
+
+Each decision records per-language detail in `decisions.log` and `/status` `recent_decisions`: for `en` and `pt-BR`, the source is an embedded track (`index`/`codec`), a Bazarr provider (`provider`/`score`), or `missing`.
 
 ## Persistent Files
 
