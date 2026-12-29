@@ -90,6 +90,18 @@ class Config:
     @property
     def pack_download_wait_seconds(self) -> int:
         return int(os.environ.get("PACK_DOWNLOAD_WAIT_SECONDS", "21600"))
+
+    @property
+    def pack_complete_wait_seconds(self) -> int:
+        return int(os.environ.get("PACK_COMPLETE_WAIT_SECONDS", "1800"))
+
+    @property
+    def pack_import_wait_seconds(self) -> int:
+        return int(os.environ.get("PACK_IMPORT_WAIT_SECONDS", "1800"))
+
+    @property
+    def pack_listing_retries(self) -> int:
+        return int(os.environ.get("PACK_LISTING_RETRIES", "5"))
     
     @property
     def excluded_tags(self) -> list:

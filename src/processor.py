@@ -564,6 +564,9 @@ async def process_sonarr_event(event: dict[str, Any]) -> None:
             ep_num = ep.get("episodeNumber", 0)
             ep_desc = f"{series_title} S{season:02d}E{ep_num:02d}"
             if episode_data.get("hasFile") is False:
+                if event.get("_pack_fallback"):
+                    monitored_episodes.append(ep)
+                    continue
                 await _recover_missing_sonarr_file(sonarr, episode_id, ep_desc)
                 continue
             if not episode_data.get("monitored", True):
@@ -641,6 +644,8 @@ async def process_sonarr_event(event: dict[str, Any]) -> None:
             return
 
         linked = await _sonarr_file_episode_ids(sonarr, episode_file_id)
+        if event.get("_pack_fallback") and not episode_file_id:
+            linked = [first.get("id")]
         if linked is None or len(linked) != 1:
             await log_decision({
                 "action": "keep",
