@@ -180,16 +180,19 @@ For each imported movie or episode:
      - If English is missing, add the item to the Whisper fallback queue
    - If usable alternatives exist but none has evidence of better coverage, **KEEP** the current file with reason `keep_no_better_alternative` and log why each alternative was passed over. Missing English still goes to the Whisper queue, and missing PT-BR with English covered is noted for translation.
    - If a qualifying alternative exists and `attempts < MAX_RETRIES`:
+     - For Sonarr, list every episode linked to the current `episodeFileId`. If the file covers more than one episode, or that list cannot be read, keep the file with `keep_multi_episode_file`. A season pack that imported one file per episode is still handled one file at a time. The same check runs again just before delete.
      - Snapshot the current grab-history ids for that movie or episode
      - Grab the best qualifying alternative directly (`POST /api/v3/release`) while the current file is still in place. Radarr and Sonarr cache the interactive search for 30 minutes and `POST /release` does not re-check `approved` or the cutoff rejection.
      - Confirm the grab from the queue, or from a grab-history id that was not in the snapshot. A later `downloadFailed` event for that download id is not success.
      - Re-check the queue and new history before every retry, so a timeout after a successful grab does not grab twice
+     - If the `POST` succeeded, wait about 30 seconds for the queue or history before retrying that same release. The wait stops on SIGTERM. A successful `POST` that is still unconfirmed does not move on to a different release. The current file is kept.
      - If the grab cannot be confirmed, keep the current file and finish as a keep. Do not delete it.
      - Only after the grab is confirmed, delete the original file and set the movie or episode monitored again. If a fast download already imported a different file, do not delete that new file. If import is blocked because the old file is still present, delete the old file so the import can proceed.
      - Do not call `POST /history/failed/{id}`. That endpoint marks the release failed and, when automatic redownload is enabled, starts an unrestricted movie or episode search.
      - If that grab fails, retry it, then grab another release that already passed the same evidence rules
      - Do not run an unrestricted `MoviesSearch` / `EpisodeSearch`, which could grab a release that never passed the evidence check
-     - After the file is deleted, keep the pending job until the replacement imports. If that download fails, grab another evidence-qualified release or record the job as unresolved.
+     - After the file is deleted, keep the pending job until the replacement imports. If that download fails, grab another evidence-qualified release or record the job as unresolved. A watching job that is neither queued nor imported is given a bounded wait, then the same recovery runs. The wait does not expire while the replacement is still queued.
+     - An item with an active pending job is not skipped for being unmonitored. The service monitors it again so the replacement import can be checked.
 
 Each decision records per-language detail in `decisions.log` and `/status` `recent_decisions`: for `en` and `pt-BR`, the source is an embedded track (`index`/`codec`), a Bazarr provider (`provider`/`score`), or `missing`.
 

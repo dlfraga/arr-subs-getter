@@ -42,6 +42,17 @@ class SonarrClient:
         ) as resp:
             resp.raise_for_status()
             return await resp.json()
+
+    async def get_episodes_by_file_id(self, episode_file_id: int) -> list[dict[str, Any]]:
+        session = await self._get_session()
+        async with session.get(
+            f"{self.url}/api/v3/episode",
+            params={"episodeFileId": episode_file_id},
+            headers=self.headers,
+        ) as resp:
+            resp.raise_for_status()
+            data = await resp.json()
+            return data if isinstance(data, list) else []
     
     async def get_tags(self) -> list[dict[str, Any]]:
         session = await self._get_session()

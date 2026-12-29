@@ -938,6 +938,7 @@ class TestRequiredLanguages:
         }
         mock_sonarr.get_tag_labels.return_value = []
         mock_sonarr.get_episode.return_value = {"id": 200, "monitored": True}
+        mock_sonarr.get_episodes_by_file_id.return_value = [{"id": 200, "episodeFileId": 300}]
         mock_sonarr.find_grab_history_id.return_value = 55
         mock_sonarr.get_releases.return_value = [
             _approved_alternative("Test.Series.S01E05.1080p.BluRay.x264.ENG.PT-BR", "ep-guid", 4)
@@ -1153,6 +1154,7 @@ class TestSafeRejectPath:
         }
         mock_sonarr.get_tag_labels.return_value = []
         mock_sonarr.get_episode.return_value = {"id": 200, "monitored": True}
+        mock_sonarr.get_episodes_by_file_id.return_value = [{"id": 200, "episodeFileId": 300}]
         mock_sonarr.find_grab_history_id.return_value = 55
         mock_sonarr.get_releases.return_value = []
         mock_sonarr.get_blocklist.return_value = []
@@ -1506,6 +1508,7 @@ class TestSubtitleEvidenceAlternatives:
         }
         mock_sonarr.get_tag_labels.return_value = []
         mock_sonarr.get_episode.return_value = {"id": 200, "monitored": True}
+        mock_sonarr.get_episodes_by_file_id.return_value = [{"id": 200, "episodeFileId": 300}]
         mock_sonarr.get_releases.return_value = [
             _approved_alternative("Test.Series.S01E05.1080p.WEBRip.X264-LAMA", "lama-guid", 8)
         ]
