@@ -100,6 +100,23 @@ class TestRadarrClient:
             finally:
                 await client.close()
 
+    @pytest.mark.asyncio
+    async def test_get_releases_and_grab(self):
+        with aioresponses() as m:
+            m.get(
+                "http://localhost:7878/api/v3/release?movieId=123",
+                payload=[{"guid": "abc", "indexerId": 2, "approved": True}],
+            )
+            m.post("http://localhost:7878/api/v3/release", payload={"grabbed": True})
+            client = RadarrClient("http://localhost:7878", "test-key")
+            try:
+                releases = await client.get_releases(123)
+                assert releases[0]["guid"] == "abc"
+                result = await client.grab_release("abc", 2)
+                assert result["grabbed"] is True
+            finally:
+                await client.close()
+
 
 class TestSonarrClient:
     @pytest.mark.asyncio

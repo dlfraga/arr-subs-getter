@@ -333,7 +333,12 @@ async def process_radarr_event(event: dict[str, Any]) -> None:
             download_id=download_id,
             resolved_path=resolved_path,
             coverage=coverage,
-            reject_fn=lambda: _reject_radarr_release(radarr, movie_id, movie_file_id, download_id, release_title),
+            find_alternative_fn=lambda: _find_radarr_alternative(
+                radarr, movie_id, release_title, download_id, release
+            ),
+            reject_fn=lambda alternative: _reject_radarr_release(
+                radarr, movie_id, movie_file_id, download_id, release_title, alternative
+            ),
             extra={"movie_id": movie_id},
         )
         
@@ -484,8 +489,17 @@ async def process_sonarr_event(event: dict[str, Any]) -> None:
             download_id=download_id,
             resolved_path=resolved_path,
             coverage=coverage,
-            reject_fn=lambda: _reject_sonarr_release(
-                sonarr, first.get("id"), episode_file_id, download_id, release_title, episode_ids
+            find_alternative_fn=lambda: _find_sonarr_alternative(
+                sonarr, first.get("id"), release_title, download_id, release
+            ),
+            reject_fn=lambda alternative: _reject_sonarr_release(
+                sonarr,
+                first.get("id"),
+                episode_file_id,
+                download_id,
+                release_title,
+                episode_ids,
+                alternative,
             ),
             extra={"episode_id": first.get("id"), "episode_file_id": episode_file_id},
         )
@@ -651,13 +665,161 @@ def _keep_reason(coverage: dict[str, Any]) -> str:
     return "languages_covered"
 
 
+def _normalize_release_key(value: Any) -> str:
+    return str(value or "").strip().lower()
+
+
+def _release_is_current(
+    candidate: dict[str, Any],
+    release_title: str,
+    download_id: str,
+    current_release: Optional[dict[str, Any]] = None,
+) -> bool:
+    current_release = current_release or {}
+    candidate_title = _normalize_release_key(candidate.get("title") or candidate.get("releaseTitle"))
+    current_titles = {
+        _normalize_release_key(release_title),
+        _normalize_release_key(current_release.get("releaseTitle") or current_release.get("title")),
+    }
+    current_titles.discard("")
+    if candidate_title and candidate_title in current_titles:
+        return True
+
+    candidate_guid = _normalize_release_key(candidate.get("guid"))
+    current_guids = {
+        _normalize_release_key(current_release.get("guid")),
+        _normalize_release_key(download_id),
+    }
+    current_guids.discard("")
+    if candidate_guid and candidate_guid in current_guids:
+        return True
+
+    candidate_download = _normalize_release_key(
+        candidate.get("downloadId") or candidate.get("download_id")
+    )
+    if download_id and candidate_download and candidate_download == _normalize_release_key(download_id):
+        return True
+    return False
+
+
+def _blocklist_keys(blocklist: list[dict[str, Any]]) -> set[str]:
+    keys: set[str] = set()
+    for item in blocklist or []:
+        for field in ("sourceTitle", "title", "guid", "torrentInfoHash"):
+            key = _normalize_release_key(item.get(field))
+            if key:
+                keys.add(key)
+    return keys
+
+
+def _release_is_blocklisted(candidate: dict[str, Any], blocklist_keys: set[str]) -> bool:
+    rejections = candidate.get("rejections") or []
+    if any("blocklist" in str(reason).lower() for reason in rejections):
+        return True
+    for field in ("title", "guid", "releaseTitle"):
+        key = _normalize_release_key(candidate.get(field))
+        if key and key in blocklist_keys:
+            return True
+    return False
+
+
+def _release_rank(candidate: dict[str, Any]) -> tuple:
+    return (
+        int(candidate.get("customFormatScore") or 0),
+        int(candidate.get("qualityWeight") or 0),
+        int(candidate.get("seeders") or 0),
+    )
+
+
+def pick_best_alternative(
+    releases: list[dict[str, Any]],
+    release_title: str,
+    download_id: str = "",
+    current_release: Optional[dict[str, Any]] = None,
+    blocklist: Optional[list[dict[str, Any]]] = None,
+) -> Optional[dict[str, Any]]:
+    blocklist_keys = _blocklist_keys(blocklist or [])
+    approved: list[dict[str, Any]] = []
+    for candidate in releases or []:
+        if not isinstance(candidate, dict):
+            continue
+        if not _as_bool(candidate.get("approved", False)):
+            continue
+        if _release_is_current(candidate, release_title, download_id, current_release):
+            continue
+        if _release_is_blocklisted(candidate, blocklist_keys):
+            continue
+        if not candidate.get("guid") or candidate.get("indexerId") is None:
+            continue
+        approved.append(candidate)
+    if not approved:
+        return None
+    approved.sort(key=_release_rank, reverse=True)
+    best = approved[0]
+    return {
+        "guid": best.get("guid"),
+        "indexerId": best.get("indexerId"),
+        "title": best.get("title") or best.get("releaseTitle") or "",
+        "customFormatScore": best.get("customFormatScore", 0),
+    }
+
+
+async def _find_radarr_alternative(
+    radarr: RadarrClient,
+    movie_id: int,
+    release_title: str,
+    download_id: str,
+    current_release: dict[str, Any],
+) -> Optional[dict[str, Any]]:
+    try:
+        releases = await radarr.get_releases(movie_id)
+        blocklist = await radarr.get_blocklist()
+    except Exception as exc:
+        logger.warning(f"Could not search Radarr alternatives for movie {movie_id}: {exc}")
+        return None
+    return pick_best_alternative(releases, release_title, download_id, current_release, blocklist)
+
+
+async def _find_sonarr_alternative(
+    sonarr: SonarrClient,
+    episode_id: int,
+    release_title: str,
+    download_id: str,
+    current_release: dict[str, Any],
+) -> Optional[dict[str, Any]]:
+    try:
+        releases = await sonarr.get_releases(episode_id)
+        blocklist = await sonarr.get_blocklist()
+    except Exception as exc:
+        logger.warning(f"Could not search Sonarr alternatives for episode {episode_id}: {exc}")
+        return None
+    return pick_best_alternative(releases, release_title, download_id, current_release, blocklist)
+
+
+def _queue_has_item(queue: list[dict[str, Any]], media_type: str, item_id: int) -> bool:
+    for item in queue or []:
+        if media_type == "movie" and item.get("movieId") == item_id:
+            return True
+        if media_type != "movie":
+            if item.get("episodeId") == item_id:
+                return True
+            episode = item.get("episode") or {}
+            if episode.get("id") == item_id:
+                return True
+            episode_ids = item.get("episodeIds") or []
+            if item_id in episode_ids:
+                return True
+    return False
+
+
 async def _reject_radarr_release(
     radarr: RadarrClient,
     movie_id: int,
     movie_file_id: Optional[int],
     download_id: str,
     release_title: str,
-) -> None:
+    alternative: dict[str, Any],
+) -> dict[str, Any]:
     grab_history_id = await radarr.find_grab_history_id(movie_id, download_id, release_title)
     if grab_history_id:
         await radarr.mark_failed(grab_history_id)
@@ -665,8 +827,39 @@ async def _reject_radarr_release(
     if movie_file_id:
         await radarr.delete_movie_file(movie_file_id)
         logger.info("Deleted movie file from Radarr")
-    await radarr.search_movie(movie_id)
-    logger.info("Triggered new search for movie")
+
+    await radarr.set_movie_monitored(movie_id, True)
+    movie = await radarr.get_movie(movie_id)
+    monitored = bool(movie.get("monitored"))
+    if not monitored:
+        logger.warning(f"Movie {movie_id} is still unmonitored after re-monitor")
+
+    grabbed = False
+    grab_error = ""
+    try:
+        await radarr.grab_release(alternative["guid"], int(alternative["indexerId"]))
+        grabbed = True
+        logger.info(f"Grabbed alternative release '{alternative.get('title')}' for movie {movie_id}")
+    except Exception as exc:
+        grab_error = str(exc)
+        logger.warning(f"Direct grab failed for movie {movie_id}: {exc}")
+        await radarr.search_movie(movie_id)
+        logger.info("Fell back to MoviesSearch after grab failure")
+
+    queued = False
+    try:
+        queued = _queue_has_item(await radarr.get_queue(), "movie", movie_id)
+    except Exception as exc:
+        logger.warning(f"Could not verify Radarr queue for movie {movie_id}: {exc}")
+
+    return {
+        "grabbed": grabbed,
+        "queued": queued or grabbed,
+        "monitored": monitored,
+        "grab_error": grab_error,
+        "alternative": alternative,
+        "fallback_search": not grabbed,
+    }
 
 
 async def _reject_sonarr_release(
@@ -676,7 +869,8 @@ async def _reject_sonarr_release(
     download_id: str,
     release_title: str,
     episode_ids: list[int],
-) -> None:
+    alternative: dict[str, Any],
+) -> dict[str, Any]:
     grab_history_id = await sonarr.find_grab_history_id(episode_id, download_id, release_title)
     if grab_history_id:
         await sonarr.mark_failed(grab_history_id)
@@ -684,8 +878,79 @@ async def _reject_sonarr_release(
     if episode_file_id:
         await sonarr.delete_episode_file(episode_file_id)
         logger.info("Deleted episode file from Sonarr")
-    await sonarr.search_episode(episode_ids)
-    logger.info("Triggered new search for episode")
+
+    await sonarr.set_episodes_monitored(episode_ids, True)
+    monitored = True
+    for eid in episode_ids:
+        episode = await sonarr.get_episode(eid)
+        if not episode.get("monitored", False):
+            monitored = False
+            logger.warning(f"Episode {eid} is still unmonitored after re-monitor")
+
+    grabbed = False
+    grab_error = ""
+    try:
+        await sonarr.grab_release(alternative["guid"], int(alternative["indexerId"]))
+        grabbed = True
+        logger.info(f"Grabbed alternative release '{alternative.get('title')}' for episode {episode_id}")
+    except Exception as exc:
+        grab_error = str(exc)
+        logger.warning(f"Direct grab failed for episode {episode_id}: {exc}")
+        await sonarr.search_episode(episode_ids)
+        logger.info("Fell back to EpisodeSearch after grab failure")
+
+    queued = False
+    try:
+        queued = _queue_has_item(await sonarr.get_queue(), "episode", episode_id)
+    except Exception as exc:
+        logger.warning(f"Could not verify Sonarr queue for episode {episode_id}: {exc}")
+
+    return {
+        "grabbed": grabbed,
+        "queued": queued or grabbed,
+        "monitored": monitored,
+        "grab_error": grab_error,
+        "alternative": alternative,
+        "fallback_search": not grabbed,
+    }
+
+
+async def _keep_no_alternative(
+    *,
+    media_type: str,
+    retry_type: str,
+    item_id: int,
+    title: str,
+    resolved_path: str,
+    coverage: dict[str, Any],
+    extra: dict[str, Any],
+) -> None:
+    languages = _language_report(coverage)
+    english_ok = _english_covered(coverage)
+    pt_missing = _pt_br_missing(coverage)
+    decision = {
+        "action": "keep",
+        "reason": "keep_no_alternative",
+        "media_type": media_type,
+        "title": title,
+        "languages": languages,
+        **extra,
+    }
+    if config.require_all_languages and english_ok and pt_missing:
+        decision["pt_br"] = "via_translation"
+        decision["note"] = "keep_pt_br_via_translation"
+    await log_decision(decision)
+    logger.info(f"Keeping '{title}' - no approved alternative release")
+
+    if not english_ok:
+        await state_manager.mark_whisper_fallback(retry_type, item_id)
+        await add_to_whisper_queue({
+            "media_type": media_type,
+            "title": title,
+            "file_path": resolved_path,
+            **extra,
+        })
+        logger.info(f"'{title}' added to Whisper queue because English is missing and no alternative exists")
 
 
 async def _reject_or_fallback(
@@ -697,6 +962,7 @@ async def _reject_or_fallback(
     download_id: str,
     resolved_path: str,
     coverage: dict[str, Any],
+    find_alternative_fn,
     reject_fn,
     extra: Optional[dict[str, Any]] = None,
 ) -> None:
@@ -744,6 +1010,19 @@ async def _reject_or_fallback(
         logger.info(f"'{title}' added to Whisper queue after {retry_count} retries")
         return
 
+    alternative = await find_alternative_fn()
+    if not alternative:
+        await _keep_no_alternative(
+            media_type=media_type,
+            retry_type=retry_type,
+            item_id=item_id,
+            title=title,
+            resolved_path=resolved_path,
+            coverage=coverage,
+            extra=extra,
+        )
+        return
+
     if config.dry_run:
         await state_manager.increment_retry(retry_type, item_id, release_title, download_id)
         await log_decision({
@@ -754,12 +1033,13 @@ async def _reject_or_fallback(
             "release": release_title,
             "attempt": retry_count + 1,
             "languages": languages,
+            "alternative": alternative,
             **extra,
         })
         logger.info(f"[DRY RUN] Would reject '{title}' - {reject_reason}")
         return
 
-    await reject_fn()
+    result = await reject_fn(alternative)
     await state_manager.increment_retry(retry_type, item_id, release_title, download_id)
     await log_decision({
         "action": "reject",
@@ -769,6 +1049,26 @@ async def _reject_or_fallback(
         "release": release_title,
         "attempt": retry_count + 1,
         "languages": languages,
+        "alternative": alternative,
+        "grabbed": result.get("grabbed"),
+        "queued": result.get("queued"),
+        "monitored": result.get("monitored"),
         **extra,
     })
     logger.info(f"Rejected '{title}' - {reject_reason}, attempt {retry_count + 1}")
+
+    if not result.get("queued"):
+        await log_decision({
+            "action": "grab_failed",
+            "reason": "grab_failed",
+            "media_type": media_type,
+            "title": title,
+            "release": release_title,
+            "alternative": alternative,
+            "grab_error": result.get("grab_error", ""),
+            "fallback_search": result.get("fallback_search"),
+            "monitored": result.get("monitored"),
+            "languages": languages,
+            **extra,
+        })
+        logger.error(f"grab_failed for '{title}': alternative was not queued after reject")
