@@ -173,11 +173,16 @@ class SonarrClient:
             page += 1
         return records
 
-    async def get_manual_import(self, download_id: str) -> list[dict[str, Any]]:
+    async def get_manual_import(self, download_id: str, folder: str = "") -> list[dict[str, Any]]:
         session = await self._get_session()
+        params = {"filterExistingFiles": "false"}
+        if download_id:
+            params["downloadId"] = download_id
+        if folder:
+            params["folder"] = folder
         async with session.get(
             f"{self.url}/api/v3/manualimport",
-            params={"downloadId": download_id, "filterExistingFiles": "false"},
+            params=params,
             headers=self.headers,
         ) as resp:
             resp.raise_for_status()
@@ -281,3 +286,52 @@ class SonarrClient:
             if isinstance(data, dict):
                 return data.get("records", [])
             return []
+
+    async def ignore_queue_item(self, queue_id: int) -> None:
+        """Stop Sonarr tracking this download without removing its files.
+
+        On v4.0.20.3014, DELETE /queue/{id} with removeFromClient, blocklist,
+        and changeCategory all false calls IgnoreDownload and StopTracking.
+        Download history then records DownloadIgnored, and the next refresh
+        restores the item as Ignored. CompletedDownloadService.Check runs only
+        for Downloading and ImportBlocked, so an ignored download is not
+        auto-imported.
+        """
+        session = await self._get_session()
+        async with session.delete(
+            f"{self.url}/api/v3/queue/{int(queue_id)}",
+            params={
+                "removeFromClient": "false",
+                "blocklist": "false",
+                "skipRedownload": "false",
+                "changeCategory": "false",
+            },
+            headers=self.headers,
+        ) as resp:
+            resp.raise_for_status()
+
+    async def remove_queue_item(
+        self,
+        queue_id: int,
+        blocklist: bool = True,
+        skip_redownload: bool = True,
+        remove_from_client: bool = True,
+    ) -> None:
+        """Remove a queued download. skipRedownload keeps Sonarr from searching again.
+
+        QueueController.Remove calls FailedDownloadService.MarkAsFailed with
+        skipRedownload. RedownloadFailedDownloadService.Handle returns when
+        DownloadFailedEvent.SkipRedownload is true, so no EpisodeSearch or
+        SeasonSearch is queued. POST /history/failed/{id} does not pass that flag.
+        """
+        session = await self._get_session()
+        async with session.delete(
+            f"{self.url}/api/v3/queue/{int(queue_id)}",
+            params={
+                "removeFromClient": "true" if remove_from_client else "false",
+                "blocklist": "true" if blocklist else "false",
+                "skipRedownload": "true" if skip_redownload else "false",
+            },
+            headers=self.headers,
+        ) as resp:
+            resp.raise_for_status()
