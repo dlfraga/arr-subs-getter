@@ -93,6 +93,13 @@ services:
 | `MIN_SCORE_MOVIE` | `80` | Minimum Bazarr provider score for movies |
 | `MIN_SCORE_EPISODE` | `90` | Minimum Bazarr provider score for episodes |
 | `BAZARR_SYNC_WAIT_SECONDS` | `10` | Seconds to wait for Bazarr to index new media |
+| `BAZARR_SEARCH_INTERVAL_SECONDS` | `1` | Pause between Bazarr provider searches while a season pack is evaluated |
+| `PACK_QUIET_SECONDS` | `45` | Seconds to wait after the last season-pack import before evaluating the pack |
+| `PACK_MAX_WAIT_SECONDS` | `600` | Longest quiet-period wait after a season pack's grabbed episodes have imported |
+| `PACK_DOWNLOAD_WAIT_SECONDS` | `21600` | Longest wait for a replacement season pack to finish downloading |
+| `PACK_COMPLETE_WAIT_SECONDS` | `1800` | Longest wait for a season pack's grabbed episodes to finish importing |
+| `PACK_IMPORT_WAIT_SECONDS` | `1800` | Longest wait for a replacement pack import |
+| `PACK_LISTING_RETRIES` | `5` | How many times to retry an empty or unfinished pack import listing |
 | `EXCLUDED_TAGS` | `anime` | Comma-separated tags to skip (case-insensitive) |
 | `REQUIRED_LANGUAGES` | `en,pt-BR` | Comma-separated languages that must be covered |
 | `REQUIRE_ALL_LANGUAGES` | `true` | Require every language in `REQUIRED_LANGUAGES`. Set `false` to keep a release when any required language is present |
@@ -194,6 +201,22 @@ For each imported movie or episode:
      - After the file is deleted, keep the pending job until the replacement imports. If that download fails, grab another evidence-qualified release or record the job as unresolved. A watching job that is neither queued nor imported is given a bounded wait, then the same recovery runs. The wait does not expire while the replacement is still queued.
      - An item with an active pending job is not skipped for being unmonitored. The service monitors it again so the replacement import can be checked.
 
+5. **Season packs**:
+   - A Sonarr import is a season pack when several episodes share a `downloadId`, or the release title parses as a full season (`S01` with no episode number). The first episode is held as soon as grab history for that download id covers more than one episode, so the pack is not swapped one episode at a time.
+   - The grouping is stored in `pending_jobs.json` under `season_pack:<seriesId>:<season>:<downloadId>`. Separate downloads stay in separate jobs. A job that has already grabbed a replacement is never reset to collecting. A late file from the original download is recorded without changing the step. Evaluation waits until grab history for that download id matches the imported episodes, or until `PACK_COMPLETE_WAIT_SECONDS`. Quiet time alone does not start evaluation while that download is still in the queue importing. A restart resumes the same job.
+   - Anime, excluded tags, and unmonitored episodes are still skipped. A file linked to more than one episode is never deleted.
+   - Each monitored episode is checked for English and PT-BR. Bazarr provider searches are spaced by `BAZARR_SEARCH_INTERVAL_SECONDS`. A Bazarr error keeps the pack.
+   - If more than half of the evaluated episodes lack coverage, the service searches `GET /api/v3/release?seriesId=&seasonNumber=` and keeps only full-season releases. Both query parameters are required: on Sonarr v4.0.20.3014, `seriesId` alone falls through to the RSS feed.
+   - The same evidence rules apply. The pack title must match Bazarr subtitle release names by release group and source. The pack must improve coverage for more than half of the lacking episodes. An episode that already has coverage must still be evidenced for every language it has, because the replacement file is not assumed to keep the old tracks.
+   - Automatic pack import is not used for the replacement. `UpgradeSpecification` rejects a file only when the new file ranks worse than the existing one; an equal or better file can import over the old file. `CompletedDownloadService.VerifyImport` still requires every expected episode, so a partial automatic import stays blocked. Packs that would drop coverage on an episode that already has it are rejected.
+   - The pack is grabbed once while the current files stay in place. The grab intent and the queue and history ids seen before the grab are saved first. A restart reconciles a grab that already succeeded and does not post it again. The download counts as finished only when `trackedDownloadState` is `importPending`, `importBlocked`, `importing`, or `imported`. Client status `completed` alone is not enough. A failed download leaves every old file in place.
+   - Once the download is finished, the getter runs `ManualImport` for the lacking episodes only. Covered episodes keep their files. `ManualImport` skips the import decision engine. `ImportApprovedEpisodes` then replaces an existing file through `UpgradeMediaFileService.UpgradeEpisodeFile`, which deletes the old file with reason `Upgrade`, so the episode stays monitored. The listing ignores samples and other hard rejections, and ignores files from another series or season. An empty listing keeps the old files and is retried. If Sonarr already imported the pack as an upgrade, the new file ids count as success.
+   - The import wait is bounded by `PACK_IMPORT_WAIT_SECONDS`. If episodes still have no file, the job is marked unresolved in `/status` and in the log, and only the evidence-restricted single-episode path is used for those episodes.
+   - The replacement pack's own import is recognised by download id, evaluated once, and the job is cleared. Retry counts are stored per season, so two packs cannot swap forever past `MAX_RETRIES`.
+   - If half or fewer episodes lack coverage, or no better pack exists, each lacking episode uses the normal single-episode path.
+   - Sonarr v4.0.20.3014 cannot blocklist an already imported pack without a redownload. `POST /api/v3/history/failed/{id}` calls `MarkAsFailed` and does not pass `skipRedownload`. `RedownloadFailedDownloadService` then starts an unrestricted season search when automatic redownload is enabled. The blocklist API can only list or delete entries. The old pack title stays excluded in the getter's own state, and the decision log records `getter_exclusion_only`. Global Sonarr settings are not changed.
+   - `/status` lists the pack job with the other pending replacements. Pack decisions include per-episode coverage.
+
 Each decision records per-language detail in `decisions.log` and `/status` `recent_decisions`: for `en` and `pt-BR`, the source is an embedded track (`index`/`codec`), a Bazarr provider (`provider`/`score`), or `missing`.
 
 ## Persistent Files
@@ -204,7 +227,7 @@ All stored in `/config`:
 - `decisions.log` - Structured log of all decisions (JSONL)
 - `whisper_queue.jsonl` - Items marked for local Whisper processing
 - `webhook_queue.json` - Download webhooks that were accepted and not yet finished. They are restored after a restart.
-- `pending_jobs.json` - Replacement jobs keyed by `movie:<id>` or `episode:<id>`. An older single `pending_job.json` is migrated into this file. Each job stores the grab-history ids seen before the grab. Only a new history id or download id counts as this attempt. `/status` lists every pending job. If the file is gone and the replacement download failed, the service tries another evidence-qualified release or records the job as unresolved.
+- `pending_jobs.json` - Replacement jobs keyed by `movie:<id>`, `episode:<id>`, or `season_pack:<seriesId>:<season>:<downloadId>`. An older single `pending_job.json` is migrated into this file. Each job stores the grab-history ids seen before the grab. Only a new history id or download id counts as this attempt. `/status` lists every pending job. If the file is gone and the replacement download failed, the service tries another evidence-qualified release or records the job as unresolved.
 
 ## Shutdown
 

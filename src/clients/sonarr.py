@@ -134,6 +134,71 @@ class SonarrClient:
             data = await resp.json()
             return data if isinstance(data, list) else []
 
+    async def get_season_releases(self, series_id: int, season_number: int) -> list[dict[str, Any]]:
+        """Season search. Both seriesId and seasonNumber are required.
+
+        On Sonarr v4.0.20.3014, seriesId without seasonNumber falls through to RSS.
+        """
+        session = await self._get_session()
+        timeout = aiohttp.ClientTimeout(total=180)
+        async with session.get(
+            f"{self.url}/api/v3/release",
+            params={"seriesId": series_id, "seasonNumber": season_number},
+            headers=self.headers,
+            timeout=timeout,
+        ) as resp:
+            resp.raise_for_status()
+            data = await resp.json()
+            return data if isinstance(data, list) else []
+
+    async def get_history_by_download_id(self, download_id: str) -> list[dict[str, Any]]:
+        session = await self._get_session()
+        records: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            async with session.get(
+                f"{self.url}/api/v3/history",
+                params={"downloadId": download_id, "page": page, "pageSize": 200},
+                headers=self.headers,
+            ) as resp:
+                resp.raise_for_status()
+                data = await resp.json()
+            if isinstance(data, list):
+                return data
+            batch = data.get("records", []) if isinstance(data, dict) else []
+            records.extend(batch)
+            total = data.get("totalRecords", len(records)) if isinstance(data, dict) else len(records)
+            if not batch or len(records) >= total:
+                break
+            page += 1
+        return records
+
+    async def get_manual_import(self, download_id: str) -> list[dict[str, Any]]:
+        session = await self._get_session()
+        async with session.get(
+            f"{self.url}/api/v3/manualimport",
+            params={"downloadId": download_id, "filterExistingFiles": "false"},
+            headers=self.headers,
+        ) as resp:
+            resp.raise_for_status()
+            data = await resp.json()
+            return data if isinstance(data, list) else []
+
+    async def run_command(self, name: str, **payload: Any) -> dict[str, Any]:
+        session = await self._get_session()
+        body = {"name": name}
+        body.update(payload)
+        async with session.post(
+            f"{self.url}/api/v3/command",
+            headers=self.headers,
+            json=body,
+        ) as resp:
+            resp.raise_for_status()
+            if resp.content_type and "json" in resp.content_type:
+                data = await resp.json()
+                return data if isinstance(data, dict) else {}
+            return {}
+
     async def grab_release(self, guid: str, indexer_id: int) -> dict[str, Any]:
         session = await self._get_session()
         async with session.post(
