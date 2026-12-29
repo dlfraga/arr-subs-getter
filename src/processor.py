@@ -7,6 +7,14 @@ import re
 from typing import Any, Optional
 
 from .config import config
+from .journal import (
+    append_webhook,
+    clear_pending_job,
+    load_pending_job,
+    load_webhook_queue,
+    remove_webhook,
+    save_pending_job,
+)
 from .state import state_manager, log_decision, add_to_whisper_queue
 from .clients import RadarrClient, SonarrClient, BazarrClient
 from .clients.bazarr import bazarr_internal_id
@@ -27,52 +35,105 @@ class EventQueue:
     def __init__(self):
         self._queue: Optional[asyncio.Queue] = None
         self._processing = False
+        self._accepting = True
         self._stop_event: Optional[asyncio.Event] = None
+        self._restored = False
+        self._lock: Optional[asyncio.Lock] = None
+        self.current_event: Optional[dict[str, Any]] = None
 
     def _ensure_queue(self) -> asyncio.Queue:
         if self._queue is None:
             self._queue = asyncio.Queue()
         return self._queue
+
+    def _ensure_lock(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
+
+    @property
+    def accepting(self) -> bool:
+        return self._accepting
+
+    def stop_accepting(self) -> None:
+        self._accepting = False
+
+    async def restore(self) -> None:
+        """Load webhooks that were queued but not finished before the last stop."""
+        async with self._ensure_lock():
+            if self._restored:
+                return
+            queue = self._ensure_queue()
+            for event in load_webhook_queue():
+                await queue.put(event)
+            self._restored = True
     
     async def enqueue(self, event: dict[str, Any]) -> None:
-        await self._ensure_queue().put(event)
+        if not self._accepting:
+            raise RuntimeError("webhook queue is not accepting events")
+        async with self._ensure_lock():
+            stored = append_webhook(event)
+            await self._ensure_queue().put(stored)
     
     @property
     def depth(self) -> int:
         if self._queue is None:
             return 0
         return self._queue.qsize()
+
+    async def _cancel_waiters(self, tasks: set[asyncio.Task]) -> None:
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
     
     async def process_loop(self) -> None:
         self._queue = asyncio.Queue()
+        self._restored = False
         self._processing = True
+        self._accepting = True
         self._stop_event = asyncio.Event()
-        while self._processing:
-            get_task = asyncio.create_task(self._queue.get())
-            stop_task = asyncio.create_task(self._stop_event.wait())
-            done, pending = await asyncio.wait(
-                {get_task, stop_task},
-                return_when=asyncio.FIRST_COMPLETED
-            )
-            for task in pending:
-                task.cancel()
+        await self.restore()
+        try:
+            while self._processing:
+                get_task = asyncio.create_task(self._queue.get())
+                stop_task = asyncio.create_task(self._stop_event.wait())
+                done, pending = await asyncio.wait(
+                    {get_task, stop_task},
+                    return_when=asyncio.FIRST_COMPLETED
+                )
+                await self._cancel_waiters(pending)
+                if stop_task in done or not self._processing:
+                    if get_task in done and not get_task.cancelled():
+                        # Leave the event on disk; it was not processed.
+                        try:
+                            get_task.result()
+                        except Exception:
+                            pass
+                    break
+                event = get_task.result()
+                self.current_event = event
                 try:
-                    await task
+                    await process_event(event)
                 except asyncio.CancelledError:
-                    pass
-            if stop_task in done:
-                break
-            event = get_task.result()
-            try:
-                await process_event(event)
-            except Exception as e:
-                logger.exception(f"Error processing event: {e}")
-            finally:
-                self._queue.task_done()
-        self._queue = None
-        self._stop_event = None
+                    raise
+                except Exception as e:
+                    logger.exception(f"Error processing event: {e}")
+                else:
+                    queue_id = event.get("_queue_id")
+                    if queue_id:
+                        remove_webhook(queue_id)
+                finally:
+                    self.current_event = None
+                    self._queue.task_done()
+        finally:
+            self._processing = False
+            self._queue = None
+            self._stop_event = None
+            self._restored = False
     
     async def stop(self) -> None:
+        self._accepting = False
         self._processing = False
         if self._stop_event is not None:
             self._stop_event.set()
@@ -339,6 +400,9 @@ async def process_radarr_event(event: dict[str, Any]) -> None:
         
         resolved_path = resolve_media_path(file_path) if file_path else ""
         movie_data = await radarr.get_movie(movie_id)
+        if movie_data.get("hasFile") is False:
+            await _recover_missing_radarr_file(radarr, movie_id, movie_title)
+            return
         tag_labels = await _resolve_tag_labels(
             radarr, movie_data.get("tags", []), movie.get("tags", [])
         )
@@ -481,6 +545,9 @@ async def process_sonarr_event(event: dict[str, Any]) -> None:
             season = ep.get("seasonNumber", 0)
             ep_num = ep.get("episodeNumber", 0)
             ep_desc = f"{series_title} S{season:02d}E{ep_num:02d}"
+            if episode_data.get("hasFile") is False:
+                await _recover_missing_sonarr_file(sonarr, episode_id, ep_desc)
+                continue
             if not episode_data.get("monitored", True):
                 await log_decision({
                     "action": "skip",
@@ -1166,6 +1233,42 @@ def _queue_has_item(queue: list[dict[str, Any]], media_type: str, item_id: int) 
     return False
 
 
+def _pending_job(
+    *,
+    media_type: str,
+    item_id: int,
+    step: str,
+    file_id: Optional[int],
+    download_id: str,
+    release_title: str,
+    alternative: dict[str, Any],
+    episode_ids: Optional[list[int]] = None,
+) -> dict[str, Any]:
+    job = {
+        "media_type": media_type,
+        "item_id": item_id,
+        "step": step,
+        "file_id": file_id,
+        "download_id": download_id,
+        "release_title": release_title,
+        "alternative": alternative,
+    }
+    if episode_ids is not None:
+        job["episode_ids"] = episode_ids
+    return job
+
+
+def _history_has_title(history: list[dict[str, Any]], title: str) -> bool:
+    wanted = (title or "").strip().lower()
+    if not wanted:
+        return False
+    for event in history or []:
+        source = str(event.get("sourceTitle") or event.get("title") or "").strip().lower()
+        if source == wanted:
+            return True
+    return False
+
+
 async def _reject_radarr_release(
     radarr: RadarrClient,
     movie_id: int,
@@ -1174,19 +1277,35 @@ async def _reject_radarr_release(
     release_title: str,
     alternative: dict[str, Any],
 ) -> dict[str, Any]:
+    job = _pending_job(
+        media_type="movie",
+        item_id=movie_id,
+        step="before_blocklist",
+        file_id=movie_file_id,
+        download_id=download_id,
+        release_title=release_title,
+        alternative=alternative,
+    )
+    save_pending_job(job)
     grab_history_id = await radarr.find_grab_history_id(movie_id, download_id, release_title)
     if grab_history_id:
         await radarr.mark_failed(grab_history_id)
         logger.info("Marked release as failed in Radarr history")
+    job["step"] = "before_delete"
+    save_pending_job(job)
     if movie_file_id:
         await radarr.delete_movie_file(movie_file_id)
         logger.info("Deleted movie file from Radarr")
+    job["step"] = "deleted"
+    save_pending_job(job)
 
     await radarr.set_movie_monitored(movie_id, True)
     movie = await radarr.get_movie(movie_id)
     monitored = bool(movie.get("monitored"))
     if not monitored:
         logger.warning(f"Movie {movie_id} is still unmonitored after re-monitor")
+    job["step"] = "before_grab"
+    save_pending_job(job)
 
     grabbed = False
     grab_error = ""
@@ -1197,6 +1316,8 @@ async def _reject_radarr_release(
     except Exception as exc:
         grab_error = str(exc)
         logger.warning(f"Direct grab failed for movie {movie_id}: {exc}")
+        job["step"] = "before_search"
+        save_pending_job(job)
         await radarr.search_movie(movie_id)
         logger.info("Fell back to MoviesSearch after grab failure")
 
@@ -1205,6 +1326,8 @@ async def _reject_radarr_release(
         queued = _queue_has_item(await radarr.get_queue(), "movie", movie_id)
     except Exception as exc:
         logger.warning(f"Could not verify Radarr queue for movie {movie_id}: {exc}")
+
+    clear_pending_job()
 
     return {
         "grabbed": grabbed,
@@ -1225,15 +1348,32 @@ async def _reject_sonarr_release(
     episode_ids: list[int],
     alternative: dict[str, Any],
 ) -> dict[str, Any]:
+    job = _pending_job(
+        media_type="episode",
+        item_id=episode_id,
+        step="before_blocklist",
+        file_id=episode_file_id,
+        download_id=download_id,
+        release_title=release_title,
+        alternative=alternative,
+        episode_ids=episode_ids,
+    )
+    save_pending_job(job)
     grab_history_id = await sonarr.find_grab_history_id(episode_id, download_id, release_title)
     if grab_history_id:
         await sonarr.mark_failed(grab_history_id)
         logger.info("Marked release as failed in Sonarr history")
+    job["step"] = "before_delete"
+    save_pending_job(job)
     if episode_file_id:
         await sonarr.delete_episode_file(episode_file_id)
         logger.info("Deleted episode file from Sonarr")
+    job["step"] = "deleted"
+    save_pending_job(job)
 
     await sonarr.set_episodes_monitored(episode_ids, True)
+    job["step"] = "before_grab"
+    save_pending_job(job)
     monitored = True
     for eid in episode_ids:
         episode = await sonarr.get_episode(eid)
@@ -1250,6 +1390,8 @@ async def _reject_sonarr_release(
     except Exception as exc:
         grab_error = str(exc)
         logger.warning(f"Direct grab failed for episode {episode_id}: {exc}")
+        job["step"] = "before_search"
+        save_pending_job(job)
         await sonarr.search_episode(episode_ids)
         logger.info("Fell back to EpisodeSearch after grab failure")
 
@@ -1258,6 +1400,8 @@ async def _reject_sonarr_release(
         queued = _queue_has_item(await sonarr.get_queue(), "episode", episode_id)
     except Exception as exc:
         logger.warning(f"Could not verify Sonarr queue for episode {episode_id}: {exc}")
+
+    clear_pending_job()
 
     return {
         "grabbed": grabbed,
@@ -1444,3 +1588,202 @@ async def _reject_or_fallback(
             **extra,
         })
         logger.error(f"grab_failed for '{title}': alternative was not queued after reject")
+
+
+async def _recover_missing_radarr_file(radarr: RadarrClient, movie_id: int, title: str) -> None:
+    """A webhook arrived after the file was already deleted. Finish the replacement if needed."""
+    pending = load_pending_job()
+    if pending and pending.get("media_type") == "movie" and pending.get("item_id") == movie_id:
+        await resume_pending_job()
+        return
+    try:
+        queued = _queue_has_item(await radarr.get_queue(), "movie", movie_id)
+    except Exception as exc:
+        logger.warning(f"Could not check Radarr queue for movie {movie_id}: {exc}")
+        queued = False
+    if queued:
+        await log_decision({
+            "action": "skip",
+            "reason": "replacement_already_queued",
+            "media_type": "movie",
+            "movie_id": movie_id,
+            "title": title,
+        })
+        return
+    await radarr.set_movie_monitored(movie_id, True)
+    await radarr.search_movie(movie_id)
+    await log_decision({
+        "action": "resume",
+        "reason": "missing_file_search",
+        "media_type": "movie",
+        "movie_id": movie_id,
+        "title": title,
+    })
+
+
+async def _recover_missing_sonarr_file(sonarr: SonarrClient, episode_id: int, title: str) -> None:
+    pending = load_pending_job()
+    if pending and pending.get("media_type") == "episode" and (
+        pending.get("item_id") == episode_id or episode_id in (pending.get("episode_ids") or [])
+    ):
+        await resume_pending_job()
+        return
+    try:
+        queued = _queue_has_item(await sonarr.get_queue(), "episode", episode_id)
+    except Exception as exc:
+        logger.warning(f"Could not check Sonarr queue for episode {episode_id}: {exc}")
+        queued = False
+    if queued:
+        await log_decision({
+            "action": "skip",
+            "reason": "replacement_already_queued",
+            "media_type": "episode",
+            "episode_id": episode_id,
+            "title": title,
+        })
+        return
+    await sonarr.set_episodes_monitored([episode_id], True)
+    await sonarr.search_episode([episode_id])
+    await log_decision({
+        "action": "resume",
+        "reason": "missing_file_search",
+        "media_type": "episode",
+        "episode_id": episode_id,
+        "title": title,
+    })
+
+
+async def resume_pending_job() -> Optional[dict[str, Any]]:
+    """Finish a replacement that stopped after a destructive step. Safe to call twice."""
+    job = load_pending_job()
+    if not job:
+        return None
+    media_type = job.get("media_type")
+    if media_type == "movie":
+        return await _resume_radarr_job(job)
+    if media_type == "episode":
+        return await _resume_sonarr_job(job)
+    logger.warning(f"Ignoring pending job with unknown media type: {media_type}")
+    return None
+
+
+async def _resume_radarr_job(job: dict[str, Any]) -> dict[str, Any]:
+    radarr = RadarrClient()
+    movie_id = int(job["item_id"])
+    alternative = job.get("alternative") or {}
+    try:
+        movie = await radarr.get_movie(movie_id)
+        if movie.get("hasFile"):
+            clear_pending_job()
+            return {"action": "cleared", "reason": "file_present"}
+
+        queue = await radarr.get_queue()
+        history = await radarr.get_history(movie_id, "grabbed")
+        if _queue_has_item(queue, "movie", movie_id) or _history_has_title(history, alternative.get("title", "")):
+            await radarr.set_movie_monitored(movie_id, True)
+            clear_pending_job()
+            await log_decision({
+                "action": "resume",
+                "reason": "replacement_already_grabbed",
+                "media_type": "movie",
+                "movie_id": movie_id,
+                "alternative": alternative,
+            })
+            return {"action": "cleared", "reason": "replacement_already_grabbed"}
+
+        step = job.get("step") or ""
+        if step in {"before_blocklist", "before_delete"} and movie.get("hasFile") is not False:
+            # File is still present or Radarr did not say it was deleted. Do not delete again here.
+            clear_pending_job()
+            return {"action": "cleared", "reason": "file_not_confirmed_deleted"}
+
+        await radarr.set_movie_monitored(movie_id, True)
+        grabbed = False
+        grab_error = ""
+        if alternative.get("guid") and alternative.get("indexerId") is not None:
+            job["step"] = "before_grab"
+            save_pending_job(job)
+            try:
+                await radarr.grab_release(alternative["guid"], int(alternative["indexerId"]))
+                grabbed = True
+            except Exception as exc:
+                grab_error = str(exc)
+                logger.warning(f"Resume grab failed for movie {movie_id}: {exc}")
+        if not grabbed:
+            job["step"] = "before_search"
+            save_pending_job(job)
+            await radarr.search_movie(movie_id)
+        queued = _queue_has_item(await radarr.get_queue(), "movie", movie_id)
+        clear_pending_job()
+        await log_decision({
+            "action": "resume",
+            "reason": "grabbed" if grabbed or queued else "searched",
+            "media_type": "movie",
+            "movie_id": movie_id,
+            "alternative": alternative,
+            "grab_error": grab_error,
+        })
+        return {"action": "resumed", "grabbed": grabbed, "queued": queued}
+    finally:
+        await radarr.close()
+
+
+async def _resume_sonarr_job(job: dict[str, Any]) -> dict[str, Any]:
+    sonarr = SonarrClient()
+    episode_id = int(job["item_id"])
+    episode_ids = job.get("episode_ids") or [episode_id]
+    alternative = job.get("alternative") or {}
+    try:
+        episode = await sonarr.get_episode(episode_id)
+        if episode.get("hasFile"):
+            clear_pending_job()
+            return {"action": "cleared", "reason": "file_present"}
+
+        queue = await sonarr.get_queue()
+        history = await sonarr.get_history(episode_id, "grabbed")
+        if _queue_has_item(queue, "episode", episode_id) or _history_has_title(history, alternative.get("title", "")):
+            await sonarr.set_episodes_monitored(episode_ids, True)
+            clear_pending_job()
+            await log_decision({
+                "action": "resume",
+                "reason": "replacement_already_grabbed",
+                "media_type": "episode",
+                "episode_id": episode_id,
+                "alternative": alternative,
+            })
+            return {"action": "cleared", "reason": "replacement_already_grabbed"}
+
+        step = job.get("step") or ""
+        if step in {"before_blocklist", "before_delete"} and episode.get("hasFile") is not False:
+            clear_pending_job()
+            return {"action": "cleared", "reason": "file_not_confirmed_deleted"}
+
+        await sonarr.set_episodes_monitored(episode_ids, True)
+        grabbed = False
+        grab_error = ""
+        if alternative.get("guid") and alternative.get("indexerId") is not None:
+            job["step"] = "before_grab"
+            save_pending_job(job)
+            try:
+                await sonarr.grab_release(alternative["guid"], int(alternative["indexerId"]))
+                grabbed = True
+            except Exception as exc:
+                grab_error = str(exc)
+                logger.warning(f"Resume grab failed for episode {episode_id}: {exc}")
+        if not grabbed:
+            job["step"] = "before_search"
+            save_pending_job(job)
+            await sonarr.search_episode(episode_ids)
+        queued = _queue_has_item(await sonarr.get_queue(), "episode", episode_id)
+        clear_pending_job()
+        await log_decision({
+            "action": "resume",
+            "reason": "grabbed" if grabbed or queued else "searched",
+            "media_type": "episode",
+            "episode_id": episode_id,
+            "alternative": alternative,
+            "grab_error": grab_error,
+        })
+        return {"action": "resumed", "grabbed": grabbed, "queued": queued}
+    finally:
+        await sonarr.close()

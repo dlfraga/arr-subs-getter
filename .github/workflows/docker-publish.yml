@@ -85,3 +85,8 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Container stop smoke test
+        run: |
+          docker build -t arr-subs-getter:smoke .
+          bash scripts/docker-stop-smoke.sh arr-subs-getter:smoke

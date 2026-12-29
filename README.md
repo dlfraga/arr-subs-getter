@@ -196,6 +196,12 @@ All stored in `/config`:
 - `state.json` - Retry counts and rejected release titles per item. Older files without `rejected_releases` still load.
 - `decisions.log` - Structured log of all decisions (JSONL)
 - `whisper_queue.jsonl` - Items marked for local Whisper processing
+- `webhook_queue.json` - Download webhooks that were accepted and not yet finished. They are restored after a restart.
+- `pending_job.json` - The replacement step in progress. Written before blocklist, delete, grab, and search. On startup the service checks the Radarr or Sonarr queue and grab history, then re-monitors and grabs or searches only if the file is gone and nothing was queued.
+
+## Shutdown
+
+`docker stop` sends SIGTERM to the Python process. The service stops accepting webhooks, starts no new jobs, and exits within a few seconds when it is idle or waiting. An unfinished webhook stays in `webhook_queue.json`. If a stop lands after a file was deleted and before the replacement was grabbed, the next start resumes that job without grabbing twice.
 
 ## Unraid Template
 
