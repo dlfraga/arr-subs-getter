@@ -8,7 +8,7 @@ A lightweight, production-ready Python webhook service for Unraid that validates
 - **Embedded subtitle detection** via `ffprobe` (English and Portuguese, including `pt-PT`, non-forced)
 - **Per-language coverage** for English and PT-BR, evaluated independently
 - **Bazarr+ v2.8.2 provider integration** only for languages not already covered by embedded tracks
-- **Safe reject path** that keeps the current file when no approved alternative exists, and otherwise blocklists, re-monitors, and grabs a replacement directly
+- **Safe reject path** that keeps the current file when no usable alternative exists, and otherwise blocklists, re-monitors, and grabs a replacement directly
 - **Whisper fallback queue** when English is still missing after retries
 - **PT-BR translation keep** when English is covered, PT-BR is not, and retries are exhausted
 - **Skip rules** for anime, excluded tags, Portuguese audio, and unmonitored items
@@ -165,17 +165,20 @@ For each imported movie or episode:
 4. **Step C - Reject with retry cap**:
    - Retry state is stored per movie id or episode id
    - After `attempts >= MAX_RETRIES`, **KEEP** the current file (Whisper if English is missing, otherwise `keep_pt_br_via_translation`)
-   - Before rejecting, search Radarr/Sonarr for an approved alternative release that is not the current grab and not already blocklisted
-   - If no approved alternative exists:
+   - Before rejecting, search Radarr/Sonarr for a usable alternative release that is not the current grab, not already blocklisted, and not a title already rejected for that item
+   - A release is usable when `approved` is true, or when every rejection is only about the file already on disk. Radarr v7.1 and Sonarr v4 emit those existing-file reasons from `UpgradeDiskSpecification`, including `Existing file meets cutoff`, equal or higher quality/revision, custom format score, and upgrades not allowed. After the current file is deleted, those cutoff rejections no longer apply, and `POST /api/v3/release` still grabs the cached search result by `guid` and `indexerId` without requiring `approved`.
+   - Any other rejection still disqualifies the release: blocklisted, quality not wanted in the profile, custom format score below the profile minimum (including an AV1 ban), unable to parse, unknown movie or series, size limits, already in queue, no seeders, and anything unrecognized. Rejections may be strings or objects with a `reason` or `message` field.
+   - Titles are compared after normalization, so the same release name from another indexer is excluded. Rejected titles are stored per movie id or episode id in `state.json`.
+   - If no usable alternative exists:
      - **KEEP** the current file with reason `keep_no_alternative`
      - Do not delete or blocklist
      - If English is covered and only PT-BR is missing, note PT-BR via translation
      - If English is missing, add the item to the Whisper fallback queue
-   - If an approved alternative exists and `attempts < MAX_RETRIES`:
+   - If a usable alternative exists and `attempts < MAX_RETRIES`:
      - Mark the current release as failed/blocklist
      - Delete the imported file
      - Set the movie or episode monitored again
-     - Grab the best approved alternative directly (`POST /api/v3/release`)
+     - Grab the best usable alternative directly (`POST /api/v3/release`)
      - Fall back to `MoviesSearch` / `EpisodeSearch` only if the direct grab fails
      - If the grab fails and nothing is queued for that item, log `grab_failed`
 
@@ -185,7 +188,7 @@ Each decision records per-language detail in `decisions.log` and `/status` `rece
 
 All stored in `/config`:
 
-- `state.json` - Retry counts and rejected releases per item
+- `state.json` - Retry counts and rejected release titles per item. Older files without `rejected_releases` still load.
 - `decisions.log` - Structured log of all decisions (JSONL)
 - `whisper_queue.jsonl` - Items marked for local Whisper processing
 

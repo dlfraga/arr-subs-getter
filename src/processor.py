@@ -666,7 +666,56 @@ def _keep_reason(coverage: dict[str, Any]) -> str:
 
 
 def _normalize_release_key(value: Any) -> str:
-    return str(value or "").strip().lower()
+    return " ".join(str(value or "").strip().lower().split())
+
+
+# Radarr v7.1 UpgradeDiskSpecification and Sonarr v4 UpgradeDiskSpecification
+# reject a candidate only because a file is already on disk. After that file is
+# deleted, POST /api/v3/release still grabs the cached search result.
+_EXISTING_FILE_REJECTION_PREFIXES = (
+    "existing file meets cutoff:",
+    "existing file on disk meets quality cutoff:",
+    "existing file on disk is of equal or higher preference:",
+    "existing file on disk is of equal or higher revision:",
+    "existing file on disk meets custom format cutoff:",
+    "existing file on disk has a equal or higher custom format score:",
+    "existing file on disk has custom format score within custom format score increment:",
+    "existing file on disk and quality profile",
+)
+
+
+def _rejection_text(reason: Any) -> str:
+    if isinstance(reason, dict):
+        for key in ("reason", "message", "Message", "Reason"):
+            if reason.get(key):
+                return str(reason[key])
+        return str(reason)
+    return str(reason or "")
+
+
+def _is_existing_file_rejection(reason: Any) -> bool:
+    text = _rejection_text(reason).strip().lower()
+    if not text:
+        return False
+    if any(text.startswith(prefix) for prefix in _EXISTING_FILE_REJECTION_PREFIXES):
+        return True
+    return text.startswith("existing file") and (
+        "cutoff" in text
+        or "equal or higher" in text
+        or "equal or better" in text
+        or "custom format" in text
+        or "not an upgrade" in text
+        or "does not allow upgrades" in text
+    )
+
+
+def _release_is_usable(candidate: dict[str, Any]) -> bool:
+    if _as_bool(candidate.get("approved", False)):
+        return True
+    rejections = candidate.get("rejections") or []
+    if not rejections:
+        return False
+    return all(_is_existing_file_rejection(reason) for reason in rejections)
 
 
 def _release_is_current(
@@ -737,13 +786,26 @@ def pick_best_alternative(
     download_id: str = "",
     current_release: Optional[dict[str, Any]] = None,
     blocklist: Optional[list[dict[str, Any]]] = None,
+    rejected_titles: Optional[list[str]] = None,
 ) -> Optional[dict[str, Any]]:
     blocklist_keys = _blocklist_keys(blocklist or [])
-    approved: list[dict[str, Any]] = []
+    if not isinstance(rejected_titles, (list, tuple, set)):
+        rejected_titles = []
+    excluded_titles = {
+        _normalize_release_key(title)
+        for title in rejected_titles
+        if _normalize_release_key(title)
+    }
+    excluded_titles.add(_normalize_release_key(release_title))
+    excluded_titles.discard("")
+    usable: list[dict[str, Any]] = []
     for candidate in releases or []:
         if not isinstance(candidate, dict):
             continue
-        if not _as_bool(candidate.get("approved", False)):
+        if not _release_is_usable(candidate):
+            continue
+        candidate_title = _normalize_release_key(candidate.get("title") or candidate.get("releaseTitle"))
+        if candidate_title and candidate_title in excluded_titles:
             continue
         if _release_is_current(candidate, release_title, download_id, current_release):
             continue
@@ -751,11 +813,11 @@ def pick_best_alternative(
             continue
         if not candidate.get("guid") or candidate.get("indexerId") is None:
             continue
-        approved.append(candidate)
-    if not approved:
+        usable.append(candidate)
+    if not usable:
         return None
-    approved.sort(key=_release_rank, reverse=True)
-    best = approved[0]
+    usable.sort(key=_release_rank, reverse=True)
+    best = usable[0]
     return {
         "guid": best.get("guid"),
         "indexerId": best.get("indexerId"),
@@ -774,10 +836,13 @@ async def _find_radarr_alternative(
     try:
         releases = await radarr.get_releases(movie_id)
         blocklist = await radarr.get_blocklist()
+        rejected_titles = await state_manager.get_rejected_titles("movie", movie_id)
     except Exception as exc:
         logger.warning(f"Could not search Radarr alternatives for movie {movie_id}: {exc}")
         return None
-    return pick_best_alternative(releases, release_title, download_id, current_release, blocklist)
+    return pick_best_alternative(
+        releases, release_title, download_id, current_release, blocklist, rejected_titles
+    )
 
 
 async def _find_sonarr_alternative(
@@ -790,10 +855,13 @@ async def _find_sonarr_alternative(
     try:
         releases = await sonarr.get_releases(episode_id)
         blocklist = await sonarr.get_blocklist()
+        rejected_titles = await state_manager.get_rejected_titles("episode", episode_id)
     except Exception as exc:
         logger.warning(f"Could not search Sonarr alternatives for episode {episode_id}: {exc}")
         return None
-    return pick_best_alternative(releases, release_title, download_id, current_release, blocklist)
+    return pick_best_alternative(
+        releases, release_title, download_id, current_release, blocklist, rejected_titles
+    )
 
 
 def _queue_has_item(queue: list[dict[str, Any]], media_type: str, item_id: int) -> bool:
@@ -940,7 +1008,7 @@ async def _keep_no_alternative(
         decision["pt_br"] = "via_translation"
         decision["note"] = "keep_pt_br_via_translation"
     await log_decision(decision)
-    logger.info(f"Keeping '{title}' - no approved alternative release")
+    logger.info(f"Keeping '{title}' - no usable alternative release")
 
     if not english_ok:
         await state_manager.mark_whisper_fallback(retry_type, item_id)

@@ -81,7 +81,9 @@ class StateManager:
                 "whisper_fallback": False,
                 "created_at": datetime.now(timezone.utc).isoformat()
             }
-        
+
+        self._state[key].setdefault("attempts", 0)
+        self._state[key].setdefault("rejected_releases", [])
         self._state[key]["attempts"] += 1
         self._state[key]["rejected_releases"].append({
             "title": release_title,
@@ -104,10 +106,23 @@ class StateManager:
                 "created_at": datetime.now(timezone.utc).isoformat()
             }
         
+        self._state[key].setdefault("attempts", 0)
+        self._state[key].setdefault("rejected_releases", [])
         self._state[key]["whisper_fallback"] = True
         self._state[key]["updated_at"] = datetime.now(timezone.utc).isoformat()
         await self.save()
     
+    async def get_rejected_titles(self, media_type: str, item_id: int) -> list[str]:
+        await self._ensure_loaded()
+        key = self._make_key(media_type, item_id)
+        titles = []
+        for item in self._state.get(key, {}).get("rejected_releases", []) or []:
+            if isinstance(item, dict) and item.get("title"):
+                titles.append(str(item["title"]))
+            elif isinstance(item, str) and item:
+                titles.append(item)
+        return titles
+
     async def get_state(self, media_type: str, item_id: int) -> dict:
         await self._ensure_loaded()
         key = self._make_key(media_type, item_id)
