@@ -606,7 +606,7 @@ class TestSonarrWebhookType:
             mock_sonarr.mark_failed.assert_not_called()
 
 
-def _approved_alternative(title="Test.Movie.2024.1080p.WEB.x264", guid="alt-guid", indexer_id=3):
+def _approved_alternative(title="Test.Movie.2024.1080p.WEB.x264.ENG.PT-BR", guid="alt-guid", indexer_id=3):
     return {
         "title": title,
         "guid": guid,
@@ -906,7 +906,7 @@ class TestRequiredLanguages:
         mock_sonarr.get_episode.return_value = {"id": 200, "monitored": True}
         mock_sonarr.find_grab_history_id.return_value = 55
         mock_sonarr.get_releases.return_value = [
-            _approved_alternative("Test.Series.S01E05.1080p.BluRay.x264", "ep-guid", 4)
+            _approved_alternative("Test.Series.S01E05.1080p.BluRay.x264.ENG.PT-BR", "ep-guid", 4)
         ]
         mock_sonarr.get_blocklist.return_value = []
         mock_sonarr.get_queue.return_value = [{"episodeId": 200}]
@@ -1107,7 +1107,7 @@ class TestSafeRejectPath:
         mock_sonarr.delete_episode_file.assert_not_called()
 
         mock_sonarr.get_releases.return_value = [
-            _approved_alternative("Test.Series.S01E05.1080p.BluRay.x264", "ep-guid", 4)
+            _approved_alternative("Test.Series.S01E05.1080p.BluRay.x264.ENG.PT-BR", "ep-guid", 4)
         ]
         mock_sonarr.get_queue.return_value = [{"episodeId": 200}]
         call_order = []
@@ -1267,3 +1267,180 @@ class TestUsableAlternatives:
             "Test.Series.S01E05.1080p.WEB.x264",
         )
         assert chosen is None
+
+
+class TestSubtitleEvidenceAlternatives:
+    def test_broken_lance_altansar_kept_over_lama_without_evidence(self):
+        from src.processor import pick_better_alternative
+
+        coverage = {"en": {"source": "embedded"}, "pt-BR": None}
+        lama = _approved_alternative(
+            "Broken.Lance.2024.1080p.WEBRip.X264.AAC-LAMA", "lama-guid", 8
+        )
+        lama["customFormatScore"] = 500
+        chosen, passed_over = pick_better_alternative([lama], coverage, [])
+        assert chosen is None
+        assert passed_over[0]["title"].endswith("LAMA")
+        assert passed_over[0]["reason"] == "loses_covered_language:en"
+
+    @pytest.mark.asyncio
+    async def test_broken_lance_import_keeps_altansar(
+        self, temp_config_dir, radarr_download_event
+    ):
+        from src.processor import process_radarr_event
+
+        radarr_download_event["source"] = "radarr"
+        radarr_download_event["movie"]["title"] = "Broken Lance"
+        radarr_download_event["movieFile"]["mediaInfo"]["subtitles"] = "eng"
+        radarr_download_event["movieFile"]["sceneName"] = "Broken.Lance.2024.1080p.WEB.H264-Altansar"
+        radarr_download_event["release"]["releaseTitle"] = "Broken.Lance.2024.1080p.WEB.H264-Altansar"
+        mock_radarr, mock_bazarr = _movie_mocks()
+        lama = _approved_alternative(
+            "Broken.Lance.2024.1080p.WEBRip.X264.AAC-LAMA", "lama-guid", 8
+        )
+        lama["customFormatScore"] = 500
+        mock_radarr.get_releases.return_value = [lama]
+
+        with patch.dict(os.environ, {
+            "CONFIG_PATH": temp_config_dir,
+            "DRY_RUN": "false",
+            "BAZARR_SYNC_WAIT_SECONDS": "0",
+        }), patch("src.processor.RadarrClient", return_value=mock_radarr), \
+             patch("src.processor.BazarrClient", return_value=mock_bazarr), \
+             patch("asyncio.sleep", new_callable=AsyncMock), \
+             patch("src.processor.log_decision", new_callable=AsyncMock) as mock_log:
+            await process_radarr_event(radarr_download_event)
+
+        decision = mock_log.call_args[0][0]
+        assert decision["action"] == "keep"
+        assert decision["reason"] == "keep_no_better_alternative"
+        assert decision["passed_over"][0]["title"].endswith("LAMA")
+        mock_radarr.delete_movie_file.assert_not_called()
+        mock_radarr.grab_release.assert_not_called()
+
+    def test_matching_release_evidence_qualifies_without_reusing_score(self):
+        from src.processor import pick_better_alternative
+
+        coverage = {"en": None, "pt-BR": None}
+        alternative = _approved_alternative(
+            "Broken.Lance.2024.1080p.WEBRip.X264.AAC-LAMA", "lama-guid", 8
+        )
+        providers = [{
+            "provider": "opensubtitles",
+            "language": "pb",
+            "score": 12,
+            "forced": "False",
+            "matches": ["hash"],
+            "release_info": ["Broken.Lance.2024.1080p.WEBRip.X264.AAC-LAMA"],
+        }]
+        chosen, _passed = pick_better_alternative([alternative], coverage, providers)
+        assert chosen is not None
+        assert chosen["evidence"]["pt-BR"] == "bazarr_release_match"
+
+    def test_explicit_language_in_title_qualifies(self):
+        from src.processor import pick_better_alternative
+
+        coverage = {"en": {"source": "embedded"}, "pt-BR": None}
+        alternative = _approved_alternative(
+            "Broken.Lance.2024.1080p.WEB.H264.ENG.PT-BR-GROUP", "lang-guid", 2
+        )
+        chosen, _passed = pick_better_alternative([alternative], coverage, [])
+        assert chosen is not None
+        assert "en" in chosen["languages"]
+        assert "pt-BR" in chosen["languages"]
+
+    def test_loss_of_already_covered_language_does_not_qualify(self):
+        from src.processor import pick_better_alternative
+
+        coverage = {"en": {"source": "embedded"}, "pt-BR": None}
+        alternative = _approved_alternative(
+            "Broken.Lance.2024.1080p.WEBRip.PT-BR-LAMA", "pt-guid", 8
+        )
+        chosen, passed_over = pick_better_alternative([alternative], coverage, [])
+        assert chosen is None
+        assert passed_over[0]["reason"] == "loses_covered_language:en"
+
+    def test_generic_webdl_custom_format_is_not_evidence(self):
+        from src.processor import alternative_subtitle_evidence
+
+        evidence = alternative_subtitle_evidence(
+            "Broken.Lance.2024.1080p.AMZN.WEB-DL.DDP5.1-GROUP",
+            [],
+        )
+        assert evidence == {}
+
+    @pytest.mark.asyncio
+    async def test_bazarr_error_keeps_file(
+        self, temp_config_dir, radarr_download_event
+    ):
+        from src.processor import process_radarr_event
+
+        radarr_download_event["source"] = "radarr"
+        radarr_download_event["movieFile"]["mediaInfo"]["subtitles"] = "eng"
+        radarr_download_event["release"]["releaseTitle"] = "Broken.Lance.2024.1080p.WEB.H264-Altansar"
+        mock_radarr, mock_bazarr = _movie_mocks()
+        mock_bazarr.get_movie_providers.side_effect = RuntimeError("Bazarr unreachable")
+        mock_radarr.get_releases.return_value = [
+            _approved_alternative("Broken.Lance.2024.1080p.WEBRip.X264.AAC-LAMA.ENG.PT-BR", "lama-guid", 8)
+        ]
+
+        with patch.dict(os.environ, {
+            "CONFIG_PATH": temp_config_dir,
+            "DRY_RUN": "false",
+            "BAZARR_SYNC_WAIT_SECONDS": "0",
+        }), patch("src.processor.RadarrClient", return_value=mock_radarr), \
+             patch("src.processor.BazarrClient", return_value=mock_bazarr), \
+             patch("asyncio.sleep", new_callable=AsyncMock), \
+             patch("src.processor.log_decision", new_callable=AsyncMock) as mock_log:
+            await process_radarr_event(radarr_download_event)
+
+        decision = mock_log.call_args[0][0]
+        assert decision["action"] == "keep"
+        assert decision["reason"] == "keep_bazarr_error"
+        mock_radarr.delete_movie_file.assert_not_called()
+        mock_radarr.mark_failed.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_sonarr_variant_keeps_english_release_without_evidence(
+        self, temp_config_dir, sonarr_download_event
+    ):
+        from src.processor import process_sonarr_event
+
+        sonarr_download_event["source"] = "sonarr"
+        sonarr_download_event["episodeFile"]["mediaInfo"]["subtitles"] = "eng"
+        sonarr_download_event["release"]["releaseTitle"] = "Test.Series.S01E05.1080p.WEB.H264-Altansar"
+        mock_sonarr = AsyncMock()
+        mock_sonarr.get_series.return_value = {
+            "id": 100,
+            "title": "Test Series",
+            "seriesType": "standard",
+            "monitored": True,
+            "tags": [],
+        }
+        mock_sonarr.get_tag_labels.return_value = []
+        mock_sonarr.get_episode.return_value = {"id": 200, "monitored": True}
+        mock_sonarr.get_releases.return_value = [
+            _approved_alternative("Test.Series.S01E05.1080p.WEBRip.X264-LAMA", "lama-guid", 8)
+        ]
+        mock_sonarr.get_blocklist.return_value = []
+        mock_sonarr.close = AsyncMock()
+        mock_bazarr = AsyncMock()
+        mock_bazarr.sync_series = AsyncMock()
+        mock_bazarr.get_episode_by_sonarr_id.return_value = {"id": 9, "sonarrEpisodeId": 200}
+        mock_bazarr.get_episode_providers.return_value = []
+        mock_bazarr.close = AsyncMock()
+
+        with patch.dict(os.environ, {
+            "CONFIG_PATH": temp_config_dir,
+            "DRY_RUN": "false",
+            "BAZARR_SYNC_WAIT_SECONDS": "0",
+        }), patch("src.processor.SonarrClient", return_value=mock_sonarr), \
+             patch("src.processor.BazarrClient", return_value=mock_bazarr), \
+             patch("asyncio.sleep", new_callable=AsyncMock), \
+             patch("src.processor.log_decision", new_callable=AsyncMock) as mock_log:
+            await process_sonarr_event(sonarr_download_event)
+
+        decision = mock_log.call_args[0][0]
+        assert decision["reason"] == "keep_no_better_alternative"
+        assert decision["passed_over"]
+        mock_sonarr.delete_episode_file.assert_not_called()

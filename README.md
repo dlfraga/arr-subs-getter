@@ -8,7 +8,7 @@ A lightweight, production-ready Python webhook service for Unraid that validates
 - **Embedded subtitle detection** via `ffprobe` (English and Portuguese, including `pt-PT`, non-forced)
 - **Per-language coverage** for English and PT-BR, evaluated independently
 - **Bazarr+ v2.8.2 provider integration** only for languages not already covered by embedded tracks
-- **Safe reject path** that keeps the current file when no usable alternative exists, and otherwise blocklists, re-monitors, and grabs a replacement directly
+- **Safe reject path** that replaces a file only when subtitle evidence predicts better coverage, and otherwise keeps the current file
 - **Whisper fallback queue** when English is still missing after retries
 - **PT-BR translation keep** when English is covered, PT-BR is not, and retries are exhausted
 - **Skip rules** for anime, excluded tags, Portuguese audio, and unmonitored items
@@ -169,16 +169,21 @@ For each imported movie or episode:
    - A release is usable when `approved` is true, or when every rejection is only about the file already on disk. Radarr v7.1 and Sonarr v4 emit those existing-file reasons from `UpgradeDiskSpecification`, including `Existing file meets cutoff`, equal or higher quality/revision, custom format score, and upgrades not allowed. After the current file is deleted, those cutoff rejections no longer apply, and `POST /api/v3/release` still grabs the cached search result by `guid` and `indexerId` without requiring `approved`.
    - Any other rejection still disqualifies the release: blocklisted, quality not wanted in the profile, custom format score below the profile minimum (including an AV1 ban), unable to parse, unknown movie or series, size limits, already in queue, no seeders, and anything unrecognized. Rejections may be strings or objects with a `reason` or `message` field.
    - Titles are compared after normalization, so the same release name from another indexer is excluded. Rejected titles are stored per movie id or episode id in `state.json`.
+   - Search Bazarr first. A usable release is chosen only when there is evidence that it improves subtitle coverage. Evidence is either a Bazarr provider result whose `release_info` matches the alternative's release group and source, or an alternative title that explicitly names the needed language or multi-subs. Bazarr+ scores and `matches` are computed against the current file, so they are not reused as scores for the alternative. A streaming WEB-DL custom format is not evidence.
+   - Replace only when that evidence covers every language the current file already covers and at least one missing language. Rank qualifying releases by languages covered, then custom format score, quality, and seeders.
+   - This evidence is a prediction, not a guarantee. The import check still runs after the replacement is imported.
+   - If Bazarr is unreachable or its search errors, **KEEP** the current file. A search error is never treated as "no subtitles".
    - If no usable alternative exists:
      - **KEEP** the current file with reason `keep_no_alternative`
      - Do not delete or blocklist
      - If English is covered and only PT-BR is missing, note PT-BR via translation
      - If English is missing, add the item to the Whisper fallback queue
-   - If a usable alternative exists and `attempts < MAX_RETRIES`:
+   - If usable alternatives exist but none has evidence of better coverage, **KEEP** the current file with reason `keep_no_better_alternative` and log why each alternative was passed over. Missing English still goes to the Whisper queue, and missing PT-BR with English covered is noted for translation.
+   - If a qualifying alternative exists and `attempts < MAX_RETRIES`:
      - Mark the current release as failed/blocklist
      - Delete the imported file
      - Set the movie or episode monitored again
-     - Grab the best usable alternative directly (`POST /api/v3/release`)
+     - Grab the best qualifying alternative directly (`POST /api/v3/release`)
      - Fall back to `MoviesSearch` / `EpisodeSearch` only if the direct grab fails
      - If the grab fails and nothing is queued for that item, log `grab_failed`
 

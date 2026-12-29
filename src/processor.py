@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import re
 from typing import Any, Optional
 
 from .config import config
@@ -237,6 +238,85 @@ async def _poll_bazarr_episode(
     return None
 
 
+async def _provider_search_rows(
+    bazarr: BazarrClient, kind: str, internal_id: int
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    search = (
+        getattr(bazarr, "search_movie_providers", None)
+        if kind == "movie"
+        else getattr(bazarr, "search_episode_providers", None)
+    )
+    if search is not None:
+        result = await search(internal_id)
+        if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], list):
+            outcomes = result[1] if isinstance(result[1], list) else []
+            return result[0], outcomes
+    getter = bazarr.get_movie_providers if kind == "movie" else bazarr.get_episode_providers
+    rows = await getter(internal_id)
+    return (rows if isinstance(rows, list) else []), []
+
+
+def _provider_search_failed(rows: list, outcomes: list[dict[str, Any]]) -> bool:
+    if rows or not outcomes:
+        return False
+    statuses = {str(item.get("status", "")).lower() for item in outcomes}
+    return not statuses.intersection({"found", "empty", "excluded"})
+
+
+async def _search_bazarr_movie(
+    bazarr: BazarrClient, movie_id: int
+) -> tuple[list[dict[str, Any]], str]:
+    try:
+        bazarr_movie = await _poll_bazarr_movie(bazarr, movie_id)
+        if not bazarr_movie:
+            return [], "Bazarr movie was not found"
+        internal_id = bazarr_internal_id(bazarr_movie, "radarrId")
+        rows, outcomes = await _provider_search_rows(bazarr, "movie", internal_id)
+    except Exception as exc:
+        logger.warning(f"Bazarr movie search failed for {movie_id}: {exc}")
+        return [], str(exc)
+    if _provider_search_failed(rows, outcomes):
+        return [], "Bazarr provider search failed"
+    return rows, ""
+
+
+async def _search_bazarr_episode(
+    bazarr: BazarrClient,
+    episodes: list[dict[str, Any]],
+    series_id: int,
+    coverage: dict[str, Any],
+) -> tuple[list[dict[str, Any]], str]:
+    collected: list[dict[str, Any]] = []
+    searched = False
+    last_error = ""
+    for ep in episodes:
+        try:
+            bazarr_episode = await _poll_bazarr_episode(bazarr, ep.get("id"), series_id)
+            if not bazarr_episode:
+                last_error = "Bazarr episode was not found"
+                continue
+            internal_id = bazarr_internal_id(bazarr_episode, "sonarrEpisodeId")
+            rows, outcomes = await _provider_search_rows(bazarr, "episode", internal_id)
+        except Exception as exc:
+            logger.warning(f"Bazarr episode search failed for {ep.get('id')}: {exc}")
+            return collected, str(exc)
+        if _provider_search_failed(rows, outcomes):
+            return collected, "Bazarr provider search failed"
+        searched = True
+        collected.extend(rows)
+        still_missing = _missing_languages(coverage) if config.require_all_languages else (
+            [] if _languages_satisfied(coverage) else _required_languages()
+        )
+        if not still_missing:
+            break
+        _apply_bazarr_coverage(coverage, rows, config.min_score_episode, still_missing)
+        if _languages_satisfied(coverage):
+            break
+    if not searched:
+        return [], last_error or "Bazarr episode was not found"
+    return collected, ""
+
+
 async def process_radarr_event(event: dict[str, Any]) -> None:
     """Process a Radarr webhook event."""
     radarr = RadarrClient()
@@ -305,11 +385,11 @@ async def process_radarr_event(event: dict[str, Any]) -> None:
             [] if _languages_satisfied(coverage) else _required_languages()
         )
 
+        providers: list[dict[str, Any]] = []
+        bazarr_error = ""
         if missing:
-            bazarr_movie = await _poll_bazarr_movie(bazarr, movie_id)
-            if bazarr_movie:
-                internal_id = bazarr_internal_id(bazarr_movie, "radarrId")
-                providers = await bazarr.get_movie_providers(internal_id)
+            providers, bazarr_error = await _search_bazarr_movie(bazarr, movie_id)
+            if not bazarr_error:
                 _apply_bazarr_coverage(coverage, providers, config.min_score_movie, missing)
 
         if _languages_satisfied(coverage):
@@ -334,7 +414,7 @@ async def process_radarr_event(event: dict[str, Any]) -> None:
             resolved_path=resolved_path,
             coverage=coverage,
             find_alternative_fn=lambda: _find_radarr_alternative(
-                radarr, movie_id, release_title, download_id, release
+                radarr, movie_id, release_title, download_id, release, coverage, providers, bazarr_error
             ),
             reject_fn=lambda alternative: _reject_radarr_release(
                 radarr, movie_id, movie_file_id, download_id, release_title, alternative
@@ -451,21 +531,12 @@ async def process_sonarr_event(event: dict[str, Any]) -> None:
             [] if _languages_satisfied(coverage) else _required_languages()
         )
 
+        providers: list[dict[str, Any]] = []
+        bazarr_error = ""
         if missing:
-            for ep in monitored_episodes:
-                bazarr_episode = await _poll_bazarr_episode(bazarr, ep.get("id"), series_id)
-                if not bazarr_episode:
-                    continue
-                internal_id = bazarr_internal_id(bazarr_episode, "sonarrEpisodeId")
-                providers = await bazarr.get_episode_providers(internal_id)
-                still_missing = _missing_languages(coverage) if config.require_all_languages else (
-                    [] if _languages_satisfied(coverage) else _required_languages()
-                )
-                if not still_missing:
-                    break
-                _apply_bazarr_coverage(coverage, providers, config.min_score_episode, still_missing)
-                if _languages_satisfied(coverage):
-                    break
+            providers, bazarr_error = await _search_bazarr_episode(
+                bazarr, monitored_episodes, series_id, coverage
+            )
 
         if _languages_satisfied(coverage):
             await log_decision({
@@ -490,7 +561,7 @@ async def process_sonarr_event(event: dict[str, Any]) -> None:
             resolved_path=resolved_path,
             coverage=coverage,
             find_alternative_fn=lambda: _find_sonarr_alternative(
-                sonarr, first.get("id"), release_title, download_id, release
+                sonarr, first.get("id"), release_title, download_id, release, coverage, providers, bazarr_error
             ),
             reject_fn=lambda alternative: _reject_sonarr_release(
                 sonarr,
@@ -780,14 +851,174 @@ def _release_rank(candidate: dict[str, Any]) -> tuple:
     )
 
 
-def pick_best_alternative(
+def _name_tokens(value: Any) -> list[str]:
+    return re.findall(r"[a-z0-9]+", str(value or "").lower())
+
+
+def _release_group(title: str) -> str:
+    text = str(title or "").strip()
+    if "-" not in text:
+        return ""
+    return re.sub(r"[^a-z0-9]", "", text.rsplit("-", 1)[-1].lower())
+
+
+def _source_families(title: str) -> set[str]:
+    compact = "".join(_name_tokens(title))
+    tokens = set(_name_tokens(title))
+    found: set[str] = set()
+    if "webrip" in compact:
+        found.add("webrip")
+    if any(marker in compact for marker in ("bluray", "bdrip", "brrip", "bdremux")):
+        found.add("bluray")
+    if "hdtv" in compact:
+        found.add("hdtv")
+    if "dvdrip" in compact or "dvd" in tokens:
+        found.add("dvd")
+    if "webrip" not in found and (
+        "webdl" in compact or "web" in tokens or tokens.intersection({"amzn", "nf", "dsnp", "hmax", "atvp"})
+    ):
+        found.add("webdl")
+    return found
+
+
+def subtitle_release_matches_alternative(subtitle_release: str, alternative_title: str) -> bool:
+    """Match a Bazarr subtitle release name to an alternative by group and source.
+
+    Bazarr+ scores and `matches` are computed against the current file, so they
+    are not used here. The subtitle release name comes from `release_info`.
+    """
+    group = _release_group(alternative_title)
+    if not group:
+        return False
+    subtitle_compact = "".join(_name_tokens(subtitle_release))
+    if group not in set(_name_tokens(subtitle_release)) and group not in subtitle_compact:
+        return False
+    alternative_sources = _source_families(alternative_title)
+    subtitle_sources = _source_families(subtitle_release)
+    if not alternative_sources or not subtitle_sources:
+        return False
+    return bool(alternative_sources.intersection(subtitle_sources))
+
+
+def _title_subtitle_languages(title: str) -> set[str]:
+    tokens = set(_name_tokens(title))
+    compact = "".join(_name_tokens(title))
+    required = set(_required_languages())
+    if tokens.intersection({"multi", "multisub", "multisubs"}) or "multisub" in compact:
+        return set(required)
+    covered: set[str] = set()
+    if "en" in required and tokens.intersection({"en", "eng", "english"}):
+        covered.add("en")
+    if "pt-BR" in required and (
+        tokens.intersection({"pt", "por", "pob", "ptbr", "portuguese", "brazilian", "brazil"})
+        or "ptbr" in compact
+    ):
+        covered.add("pt-BR")
+    return covered
+
+
+def alternative_subtitle_evidence(
+    alternative_title: str,
+    providers: Optional[list] = None,
+) -> dict[str, str]:
+    evidence = {lang: "title" for lang in _title_subtitle_languages(alternative_title)}
+    for provider_name, match in _iter_provider_candidates(providers or []):
+        if "whisper" in provider_name or _is_forced_match(match):
+            continue
+        release_name = _provider_release(match)
+        if not subtitle_release_matches_alternative(release_name, alternative_title):
+            continue
+        language = _classified_provider_language(match)
+        if language in _required_languages() and language not in evidence:
+            evidence[language] = "bazarr_release_match"
+    return evidence
+
+
+def _covered_languages(coverage: dict[str, Any]) -> set[str]:
+    return {lang for lang in _required_languages() if coverage.get(lang)}
+
+
+def evaluate_alternative(
+    candidate: dict[str, Any],
+    coverage: dict[str, Any],
+    providers: Optional[list] = None,
+) -> dict[str, Any]:
+    title = candidate.get("title") or candidate.get("releaseTitle") or ""
+    evidence = alternative_subtitle_evidence(title, providers)
+    predicted = set(evidence)
+    current = _covered_languages(coverage)
+    missing = set(_required_languages()) - current
+    lost = sorted(current - predicted)
+    gained = sorted(predicted.intersection(missing))
+    if lost:
+        reason = "loses_covered_language:" + ",".join(lost)
+        qualifies = False
+    elif not gained:
+        reason = "no_missing_language_evidence"
+        qualifies = False
+    else:
+        reason = "improves_coverage"
+        qualifies = True
+    return {
+        "title": title,
+        "guid": candidate.get("guid"),
+        "indexerId": candidate.get("indexerId"),
+        "qualifies": qualifies,
+        "reason": reason,
+        "evidence": evidence,
+        "languages": sorted(predicted),
+        "customFormatScore": candidate.get("customFormatScore", 0),
+    }
+
+
+def pick_better_alternative(
+    releases: list[dict[str, Any]],
+    coverage: dict[str, Any],
+    providers: Optional[list] = None,
+) -> tuple[Optional[dict[str, Any]], list[dict[str, Any]]]:
+    passed_over: list[dict[str, Any]] = []
+    qualified: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for candidate in releases or []:
+        evaluation = evaluate_alternative(candidate, coverage, providers)
+        if evaluation["qualifies"]:
+            qualified.append((candidate, evaluation))
+        else:
+            passed_over.append({
+                "title": evaluation["title"],
+                "reason": evaluation["reason"],
+                "evidence": evaluation["evidence"],
+            })
+    if not qualified:
+        return None, passed_over
+    qualified.sort(
+        key=lambda item: (len(item[1]["languages"]),) + _release_rank(item[0]),
+        reverse=True,
+    )
+    best, evaluation = qualified[0]
+    for candidate, other in qualified[1:]:
+        passed_over.append({
+            "title": other["title"],
+            "reason": "ranked_below_selected_alternative",
+            "evidence": other["evidence"],
+        })
+    return {
+        "guid": best.get("guid"),
+        "indexerId": best.get("indexerId"),
+        "title": best.get("title") or best.get("releaseTitle") or "",
+        "customFormatScore": best.get("customFormatScore", 0),
+        "languages": evaluation["languages"],
+        "evidence": evaluation["evidence"],
+    }, passed_over
+
+
+def list_usable_alternatives(
     releases: list[dict[str, Any]],
     release_title: str,
     download_id: str = "",
     current_release: Optional[dict[str, Any]] = None,
     blocklist: Optional[list[dict[str, Any]]] = None,
     rejected_titles: Optional[list[str]] = None,
-) -> Optional[dict[str, Any]]:
+) -> list[dict[str, Any]]:
     blocklist_keys = _blocklist_keys(blocklist or [])
     if not isinstance(rejected_titles, (list, tuple, set)):
         rejected_titles = []
@@ -814,6 +1045,20 @@ def pick_best_alternative(
         if not candidate.get("guid") or candidate.get("indexerId") is None:
             continue
         usable.append(candidate)
+    return usable
+
+
+def pick_best_alternative(
+    releases: list[dict[str, Any]],
+    release_title: str,
+    download_id: str = "",
+    current_release: Optional[dict[str, Any]] = None,
+    blocklist: Optional[list[dict[str, Any]]] = None,
+    rejected_titles: Optional[list[str]] = None,
+) -> Optional[dict[str, Any]]:
+    usable = list_usable_alternatives(
+        releases, release_title, download_id, current_release, blocklist, rejected_titles
+    )
     if not usable:
         return None
     usable.sort(key=_release_rank, reverse=True)
@@ -826,22 +1071,59 @@ def pick_best_alternative(
     }
 
 
+def _alternative_search_result(
+    releases: list[dict[str, Any]],
+    release_title: str,
+    download_id: str,
+    current_release: dict[str, Any],
+    blocklist: list[dict[str, Any]],
+    rejected_titles: list[str],
+    coverage: dict[str, Any],
+    providers: list[dict[str, Any]],
+    bazarr_error: str,
+) -> dict[str, Any]:
+    if bazarr_error:
+        return {
+            "alternative": None,
+            "keep_reason": "keep_bazarr_error",
+            "passed_over": [],
+            "bazarr_error": bazarr_error,
+        }
+    usable = list_usable_alternatives(
+        releases, release_title, download_id, current_release, blocklist, rejected_titles
+    )
+    if not usable:
+        return {"alternative": None, "keep_reason": "keep_no_alternative", "passed_over": []}
+    alternative, passed_over = pick_better_alternative(usable, coverage, providers)
+    if not alternative:
+        return {
+            "alternative": None,
+            "keep_reason": "keep_no_better_alternative",
+            "passed_over": passed_over,
+        }
+    return {"alternative": alternative, "keep_reason": "", "passed_over": passed_over}
+
+
 async def _find_radarr_alternative(
     radarr: RadarrClient,
     movie_id: int,
     release_title: str,
     download_id: str,
     current_release: dict[str, Any],
-) -> Optional[dict[str, Any]]:
+    coverage: dict[str, Any],
+    providers: list[dict[str, Any]],
+    bazarr_error: str,
+) -> dict[str, Any]:
     try:
         releases = await radarr.get_releases(movie_id)
         blocklist = await radarr.get_blocklist()
         rejected_titles = await state_manager.get_rejected_titles("movie", movie_id)
     except Exception as exc:
         logger.warning(f"Could not search Radarr alternatives for movie {movie_id}: {exc}")
-        return None
-    return pick_best_alternative(
-        releases, release_title, download_id, current_release, blocklist, rejected_titles
+        return {"alternative": None, "keep_reason": "keep_no_alternative", "passed_over": []}
+    return _alternative_search_result(
+        releases, release_title, download_id, current_release, blocklist, rejected_titles,
+        coverage, providers, bazarr_error,
     )
 
 
@@ -851,16 +1133,20 @@ async def _find_sonarr_alternative(
     release_title: str,
     download_id: str,
     current_release: dict[str, Any],
-) -> Optional[dict[str, Any]]:
+    coverage: dict[str, Any],
+    providers: list[dict[str, Any]],
+    bazarr_error: str,
+) -> dict[str, Any]:
     try:
         releases = await sonarr.get_releases(episode_id)
         blocklist = await sonarr.get_blocklist()
         rejected_titles = await state_manager.get_rejected_titles("episode", episode_id)
     except Exception as exc:
         logger.warning(f"Could not search Sonarr alternatives for episode {episode_id}: {exc}")
-        return None
-    return pick_best_alternative(
-        releases, release_title, download_id, current_release, blocklist, rejected_titles
+        return {"alternative": None, "keep_reason": "keep_no_alternative", "passed_over": []}
+    return _alternative_search_result(
+        releases, release_title, download_id, current_release, blocklist, rejected_titles,
+        coverage, providers, bazarr_error,
     )
 
 
@@ -992,23 +1278,30 @@ async def _keep_no_alternative(
     resolved_path: str,
     coverage: dict[str, Any],
     extra: dict[str, Any],
+    reason: str = "keep_no_alternative",
+    passed_over: Optional[list[dict[str, Any]]] = None,
+    bazarr_error: str = "",
 ) -> None:
     languages = _language_report(coverage)
     english_ok = _english_covered(coverage)
     pt_missing = _pt_br_missing(coverage)
     decision = {
         "action": "keep",
-        "reason": "keep_no_alternative",
+        "reason": reason,
         "media_type": media_type,
         "title": title,
         "languages": languages,
         **extra,
     }
+    if passed_over:
+        decision["passed_over"] = passed_over
+    if bazarr_error:
+        decision["bazarr_error"] = bazarr_error
     if config.require_all_languages and english_ok and pt_missing:
         decision["pt_br"] = "via_translation"
         decision["note"] = "keep_pt_br_via_translation"
     await log_decision(decision)
-    logger.info(f"Keeping '{title}' - no usable alternative release")
+    logger.info(f"Keeping '{title}' - {reason}")
 
     if not english_ok:
         await state_manager.mark_whisper_fallback(retry_type, item_id)
@@ -1018,7 +1311,7 @@ async def _keep_no_alternative(
             "file_path": resolved_path,
             **extra,
         })
-        logger.info(f"'{title}' added to Whisper queue because English is missing and no alternative exists")
+        logger.info(f"'{title}' added to Whisper queue because English is missing and no better alternative exists")
 
 
 async def _reject_or_fallback(
@@ -1078,8 +1371,16 @@ async def _reject_or_fallback(
         logger.info(f"'{title}' added to Whisper queue after {retry_count} retries")
         return
 
-    alternative = await find_alternative_fn()
+    search = await find_alternative_fn()
+    alternative = search.get("alternative") if isinstance(search, dict) else search
     if not alternative:
+        keep_reason = "keep_no_alternative"
+        passed_over = []
+        bazarr_error = ""
+        if isinstance(search, dict):
+            keep_reason = search.get("keep_reason") or keep_reason
+            passed_over = search.get("passed_over") or []
+            bazarr_error = search.get("bazarr_error") or ""
         await _keep_no_alternative(
             media_type=media_type,
             retry_type=retry_type,
@@ -1088,6 +1389,9 @@ async def _reject_or_fallback(
             resolved_path=resolved_path,
             coverage=coverage,
             extra=extra,
+            reason=keep_reason,
+            passed_over=passed_over,
+            bazarr_error=bazarr_error,
         )
         return
 
