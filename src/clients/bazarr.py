@@ -118,6 +118,12 @@ class BazarrClient:
     
     async def get_movie_providers(self, bazarr_movie_id: int) -> list[dict[str, Any]]:
         """Search providers using Bazarr's internal movie id as radarrid."""
+        rows, _outcomes = await self.search_movie_providers(bazarr_movie_id)
+        return rows
+
+    async def search_movie_providers(
+        self, bazarr_movie_id: int
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         session = await self._get_session()
         async with session.get(
             f"{self.url}/api/providers/movies",
@@ -125,10 +131,17 @@ class BazarrClient:
             headers=self.headers
         ) as resp:
             resp.raise_for_status()
-            return self._unwrap(await resp.json())
+            payload = await resp.json()
+            return self._unwrap(payload), self._provider_outcomes(payload)
     
     async def get_episode_providers(self, bazarr_episode_id: int) -> list[dict[str, Any]]:
         """Search providers using Bazarr's internal episode id as episodeid."""
+        rows, _outcomes = await self.search_episode_providers(bazarr_episode_id)
+        return rows
+
+    async def search_episode_providers(
+        self, bazarr_episode_id: int
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         session = await self._get_session()
         async with session.get(
             f"{self.url}/api/providers/episodes",
@@ -136,7 +149,13 @@ class BazarrClient:
             headers=self.headers
         ) as resp:
             resp.raise_for_status()
-            return self._unwrap(await resp.json())
+            payload = await resp.json()
+            return self._unwrap(payload), self._provider_outcomes(payload)
+
+    def _provider_outcomes(self, payload: Any) -> list[dict[str, Any]]:
+        if isinstance(payload, dict) and isinstance(payload.get("providers"), list):
+            return [item for item in payload["providers"] if isinstance(item, dict)]
+        return []
     
     async def sync_movies(self) -> None:
         """Trigger movie sync/refresh."""

@@ -42,6 +42,17 @@ class SonarrClient:
         ) as resp:
             resp.raise_for_status()
             return await resp.json()
+
+    async def get_episodes_by_file_id(self, episode_file_id: int) -> list[dict[str, Any]]:
+        session = await self._get_session()
+        async with session.get(
+            f"{self.url}/api/v3/episode",
+            params={"episodeFileId": episode_file_id},
+            headers=self.headers,
+        ) as resp:
+            resp.raise_for_status()
+            data = await resp.json()
+            return data if isinstance(data, list) else []
     
     async def get_tags(self) -> list[dict[str, Any]]:
         session = await self._get_session()
@@ -59,11 +70,14 @@ class SonarrClient:
         tag_map = {t["id"]: t["label"].lower() for t in tags}
         return [tag_map.get(tid, "") for tid in tag_ids if tid in tag_map]
     
-    async def get_history(self, episode_id: int, event_type: str = "grabbed") -> list[dict[str, Any]]:
+    async def get_history(self, episode_id: int, event_type: Optional[str] = "grabbed") -> list[dict[str, Any]]:
         session = await self._get_session()
+        params = {"episodeId": episode_id}
+        if event_type:
+            params["eventType"] = event_type
         async with session.get(
             f"{self.url}/api/v3/history",
-            params={"episodeId": episode_id, "eventType": event_type},
+            params=params,
             headers=self.headers
         ) as resp:
             resp.raise_for_status()

@@ -24,9 +24,22 @@ def reset_global_state():
     from src.state import state_manager
     state_manager._loaded = False
     state_manager._state = {}
+    from src.processor import event_queue
+    event_queue._accepting = True
+    event_queue._processing = False
+    event_queue._restored = False
+    event_queue._queue = None
+    event_queue._stop_event = None
+    event_queue._lock = None
     yield
     state_manager._loaded = False
     state_manager._state = {}
+    event_queue._accepting = True
+    event_queue._processing = False
+    event_queue._restored = False
+    event_queue._queue = None
+    event_queue._stop_event = None
+    event_queue._lock = None
 
 
 @pytest.fixture

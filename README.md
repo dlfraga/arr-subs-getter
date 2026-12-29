@@ -1,6 +1,6 @@
 # arr-subs-getter
 
-A lightweight, production-ready Python webhook service for Unraid that validates subtitles on newly imported Radarr and Sonarr media. By default it requires both English and PT-BR coverage, rejects and blocklists incomplete releases up to a configurable retry cap, then either falls back to local Whisper processing or keeps an English-covered release so Bazarr can translate PT-BR.
+A lightweight, production-ready Python webhook service for Unraid that validates subtitles on newly imported Radarr and Sonarr media. By default it requires both English and PT-BR coverage, replaces incomplete releases up to a configurable retry cap, then either falls back to local Whisper processing or keeps an English-covered release so Bazarr can translate PT-BR.
 
 ## Features
 
@@ -8,7 +8,7 @@ A lightweight, production-ready Python webhook service for Unraid that validates
 - **Embedded subtitle detection** via `ffprobe` (English and Portuguese, including `pt-PT`, non-forced)
 - **Per-language coverage** for English and PT-BR, evaluated independently
 - **Bazarr+ v2.8.2 provider integration** only for languages not already covered by embedded tracks
-- **Safe reject path** that keeps the current file when no usable alternative exists, and otherwise blocklists, re-monitors, and grabs a replacement directly
+- **Safe reject path** that replaces a file only when subtitle evidence predicts better coverage, and otherwise keeps the current file
 - **Whisper fallback queue** when English is still missing after retries
 - **PT-BR translation keep** when English is covered, PT-BR is not, and retries are exhausted
 - **Skip rules** for anime, excluded tags, Portuguese audio, and unmonitored items
@@ -169,18 +169,30 @@ For each imported movie or episode:
    - A release is usable when `approved` is true, or when every rejection is only about the file already on disk. Radarr v7.1 and Sonarr v4 emit those existing-file reasons from `UpgradeDiskSpecification`, including `Existing file meets cutoff`, equal or higher quality/revision, custom format score, and upgrades not allowed. After the current file is deleted, those cutoff rejections no longer apply, and `POST /api/v3/release` still grabs the cached search result by `guid` and `indexerId` without requiring `approved`.
    - Any other rejection still disqualifies the release: blocklisted, quality not wanted in the profile, custom format score below the profile minimum (including an AV1 ban), unable to parse, unknown movie or series, size limits, already in queue, no seeders, and anything unrecognized. Rejections may be strings or objects with a `reason` or `message` field.
    - Titles are compared after normalization, so the same release name from another indexer is excluded. Rejected titles are stored per movie id or episode id in `state.json`.
+   - Search Bazarr first. A usable release is chosen only when there is evidence that it improves subtitle coverage. Evidence is either a Bazarr provider result whose `release_info` matches the alternative's release group and source, or an alternative title that explicitly names the needed subtitle language. Bare `MULTi`, `multisub`, and `multi-subs` are not language evidence, and a language word that describes audio (`dubbed`, `dual audio`) is not subtitle evidence. The release group must match as a whole token after stripping media or subtitle extensions. Bazarr+ scores and `matches` are computed against the current file, so a matching subtitle is not required to meet `MIN_SCORE_MOVIE` or `MIN_SCORE_EPISODE`; a subtitle made for the alternative can score low against the current file. A streaming WEB-DL custom format is not evidence.
+   - Replace only when that evidence covers every language the current file already covers and at least one missing language. Rank qualifying releases by languages covered, then custom format score, quality, and seeders.
+   - This evidence is a prediction, not a guarantee. The import check still runs after the replacement is imported.
+   - If Bazarr is unreachable or its search errors, **KEEP** the current file. A search error is never treated as "no subtitles".
    - If no usable alternative exists:
      - **KEEP** the current file with reason `keep_no_alternative`
      - Do not delete or blocklist
      - If English is covered and only PT-BR is missing, note PT-BR via translation
      - If English is missing, add the item to the Whisper fallback queue
-   - If a usable alternative exists and `attempts < MAX_RETRIES`:
-     - Mark the current release as failed/blocklist
-     - Delete the imported file
-     - Set the movie or episode monitored again
-     - Grab the best usable alternative directly (`POST /api/v3/release`)
-     - Fall back to `MoviesSearch` / `EpisodeSearch` only if the direct grab fails
-     - If the grab fails and nothing is queued for that item, log `grab_failed`
+   - If usable alternatives exist but none has evidence of better coverage, **KEEP** the current file with reason `keep_no_better_alternative` and log why each alternative was passed over. Missing English still goes to the Whisper queue, and missing PT-BR with English covered is noted for translation.
+   - If a qualifying alternative exists and `attempts < MAX_RETRIES`:
+     - For Sonarr, list every episode linked to the current `episodeFileId`. If the file covers more than one episode, or that list cannot be read, keep the file with `keep_multi_episode_file`. A season pack that imported one file per episode is still handled one file at a time. The same check runs again just before delete.
+     - Snapshot the current grab-history ids for that movie or episode
+     - Grab the best qualifying alternative directly (`POST /api/v3/release`) while the current file is still in place. Radarr and Sonarr cache the interactive search for 30 minutes and `POST /release` does not re-check `approved` or the cutoff rejection.
+     - Confirm the grab from the queue, or from a grab-history id that was not in the snapshot. A later `downloadFailed` event for that download id is not success.
+     - Re-check the queue and new history before every retry, so a timeout after a successful grab does not grab twice
+     - If the `POST` succeeded, wait about 30 seconds for the queue or history before retrying that same release. The wait stops on SIGTERM. A successful `POST` that is still unconfirmed does not move on to a different release. The current file is kept.
+     - If the grab cannot be confirmed, keep the current file and finish as a keep. Do not delete it.
+     - Only after the grab is confirmed, delete the original file and set the movie or episode monitored again. If a fast download already imported a different file, do not delete that new file. If import is blocked because the old file is still present, delete the old file so the import can proceed.
+     - Do not call `POST /history/failed/{id}`. That endpoint marks the release failed and, when automatic redownload is enabled, starts an unrestricted movie or episode search.
+     - If that grab fails, retry it, then grab another release that already passed the same evidence rules
+     - Do not run an unrestricted `MoviesSearch` / `EpisodeSearch`, which could grab a release that never passed the evidence check
+     - After the file is deleted, keep the pending job until the replacement imports. If that download fails, grab another evidence-qualified release or record the job as unresolved. A watching job that is neither queued nor imported is given a bounded wait, then the same recovery runs. The wait does not expire while the replacement is still queued.
+     - An item with an active pending job is not skipped for being unmonitored. The service monitors it again so the replacement import can be checked.
 
 Each decision records per-language detail in `decisions.log` and `/status` `recent_decisions`: for `en` and `pt-BR`, the source is an embedded track (`index`/`codec`), a Bazarr provider (`provider`/`score`), or `missing`.
 
@@ -191,6 +203,12 @@ All stored in `/config`:
 - `state.json` - Retry counts and rejected release titles per item. Older files without `rejected_releases` still load.
 - `decisions.log` - Structured log of all decisions (JSONL)
 - `whisper_queue.jsonl` - Items marked for local Whisper processing
+- `webhook_queue.json` - Download webhooks that were accepted and not yet finished. They are restored after a restart.
+- `pending_jobs.json` - Replacement jobs keyed by `movie:<id>` or `episode:<id>`. An older single `pending_job.json` is migrated into this file. Each job stores the grab-history ids seen before the grab. Only a new history id or download id counts as this attempt. `/status` lists every pending job. If the file is gone and the replacement download failed, the service tries another evidence-qualified release or records the job as unresolved.
+
+## Shutdown
+
+`docker stop` sends SIGTERM to the Python process. The service stops accepting webhooks, starts no new jobs, and exits within a few seconds when it is idle or waiting. An unfinished webhook stays in `webhook_queue.json`. A stop during grab, delete, or download resumes that item's job without grabbing twice and without dropping another item's job.
 
 ## Unraid Template
 
