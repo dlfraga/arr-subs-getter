@@ -549,6 +549,11 @@ async def process_sonarr_event(event: dict[str, Any]) -> None:
             logger.warning("No episodes in Sonarr event")
             return
 
+        if not event.get("_pack_fallback"):
+            from .season_pack import handle_sonarr_pack_event
+            if await handle_sonarr_pack_event(event, sonarr, series_data, series_title):
+                return
+
         monitored_episodes = []
         for ep in episodes:
             episode_id = ep.get("id")
@@ -2358,6 +2363,8 @@ async def _recover_missing_sonarr_file(sonarr: SonarrClient, episode_id: int, ti
 async def retry_pending_replacement() -> Optional[dict[str, Any]]:
     last = None
     for job in list(load_pending_jobs().values()):
+        if job.get("media_type") == "season_pack":
+            continue
         if job.get("unresolved") and job.get("step") == "unresolved":
             continue
         step = job.get("step") or ""
@@ -2365,15 +2372,21 @@ async def retry_pending_replacement() -> Optional[dict[str, Any]]:
             continue
         if step == "watching" or step in {"grabbed", "before_delete", "deleted", "before_grab", "retry_grab"}:
             last = await _resume_one_job(job)
-    return last
+    from .season_pack import advance_season_packs
+    pack_result = await advance_season_packs()
+    return pack_result or last
 
 
 async def resume_pending_job() -> Optional[dict[str, Any]]:
     """Finish interrupted replacements. Safe to call twice."""
     last = None
     for job in list(load_pending_jobs().values()):
+        if job.get("media_type") == "season_pack":
+            continue
         last = await _resume_one_job(job)
-    return last
+    from .season_pack import advance_season_packs
+    pack_result = await advance_season_packs(force=False)
+    return pack_result or last
 
 
 async def _resume_one_job(job: dict[str, Any]) -> Optional[dict[str, Any]]:

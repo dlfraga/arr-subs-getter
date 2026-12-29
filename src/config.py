@@ -74,6 +74,22 @@ class Config:
     @property
     def bazarr_sync_wait_seconds(self) -> int:
         return int(os.environ.get("BAZARR_SYNC_WAIT_SECONDS", "10"))
+
+    @property
+    def bazarr_search_interval_seconds(self) -> float:
+        return float(os.environ.get("BAZARR_SEARCH_INTERVAL_SECONDS", "1"))
+
+    @property
+    def pack_quiet_seconds(self) -> int:
+        return int(os.environ.get("PACK_QUIET_SECONDS", "45"))
+
+    @property
+    def pack_max_wait_seconds(self) -> int:
+        return int(os.environ.get("PACK_MAX_WAIT_SECONDS", "600"))
+
+    @property
+    def pack_download_wait_seconds(self) -> int:
+        return int(os.environ.get("PACK_DOWNLOAD_WAIT_SECONDS", "21600"))
     
     @property
     def excluded_tags(self) -> list:
