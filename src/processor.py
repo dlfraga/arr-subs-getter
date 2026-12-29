@@ -14,6 +14,8 @@ from .ffprobe import (
     has_acceptable_embedded_subtitles,
     check_webhook_mediainfo_audio,
     check_webhook_mediainfo_subtitles,
+    classify_subtitle_language,
+    embedded_coverage_from_tracks,
 )
 from .paths import resolve_media_path
 
@@ -141,8 +143,64 @@ async def _inspect_media(file_path: str, media_info: dict) -> tuple[bool, bool, 
     details: list = []
     if media_info:
         has_subs, langs = check_webhook_mediainfo_subtitles(media_info)
-        details = [{"language": lang} for lang in langs]
+        details = [
+            {"language": lang, "classified": classify_subtitle_language(lang)}
+            for lang in langs
+        ]
     return portuguese, has_subs, details
+
+
+def _required_languages() -> list[str]:
+    return list(config.required_languages)
+
+
+def _empty_language_report() -> dict[str, Any]:
+    return {lang: "missing" for lang in _required_languages()}
+
+
+def _embedded_language_coverage(details: list) -> dict[str, dict]:
+    if details and any(item.get("index") is not None or item.get("codec") for item in details):
+        return embedded_coverage_from_tracks(details)
+    coverage: dict[str, dict] = {}
+    for item in details or []:
+        classified = item.get("classified") or classify_subtitle_language(item.get("language", ""))
+        if classified and classified not in coverage:
+            coverage[classified] = {
+                "source": "embedded",
+                "index": item.get("index"),
+                "codec": item.get("codec", ""),
+                "language": item.get("language", ""),
+            }
+    return coverage
+
+
+def _language_report(coverage: dict[str, Any]) -> dict[str, Any]:
+    report = _empty_language_report()
+    for lang in report:
+        if coverage.get(lang):
+            report[lang] = coverage[lang]
+    return report
+
+
+def _missing_languages(coverage: dict[str, Any]) -> list[str]:
+    return [lang for lang in _required_languages() if not coverage.get(lang)]
+
+
+def _languages_satisfied(coverage: dict[str, Any]) -> bool:
+    required = _required_languages()
+    if config.require_all_languages:
+        return all(coverage.get(lang) for lang in required)
+    return any(coverage.get(lang) for lang in required)
+
+
+def _english_covered(coverage: dict[str, Any]) -> bool:
+    if "en" not in _required_languages():
+        return True
+    return bool(coverage.get("en"))
+
+
+def _pt_br_missing(coverage: dict[str, Any]) -> bool:
+    return "pt-BR" in _required_languages() and not coverage.get("pt-BR")
 
 
 async def _poll_bazarr_movie(bazarr: BazarrClient, radarr_id: int) -> Optional[dict]:
@@ -229,7 +287,7 @@ async def process_radarr_event(event: dict[str, Any]) -> None:
             return
         
         media_info = movie_file.get("mediaInfo", {}) or {}
-        has_pt_audio, has_embedded_subs, embedded_subs = await _inspect_media(file_path, media_info)
+        has_pt_audio, _, embedded_subs = await _inspect_media(file_path, media_info)
         
         if has_pt_audio:
             await log_decision({
@@ -241,94 +299,43 @@ async def process_radarr_event(event: dict[str, Any]) -> None:
             })
             logger.info(f"Keeping movie '{movie_title}' - has Portuguese audio")
             return
-        
-        if has_embedded_subs:
+
+        coverage = _embedded_language_coverage(embedded_subs)
+        missing = _missing_languages(coverage) if config.require_all_languages else (
+            [] if _languages_satisfied(coverage) else _required_languages()
+        )
+
+        if missing:
+            bazarr_movie = await _poll_bazarr_movie(bazarr, movie_id)
+            if bazarr_movie:
+                internal_id = bazarr_internal_id(bazarr_movie, "radarrId")
+                providers = await bazarr.get_movie_providers(internal_id)
+                _apply_bazarr_coverage(coverage, providers, config.min_score_movie, missing)
+
+        if _languages_satisfied(coverage):
             await log_decision({
                 "action": "keep",
-                "reason": "embedded_subtitles",
+                "reason": _keep_reason(coverage),
                 "media_type": "movie",
                 "movie_id": movie_id,
                 "title": movie_title,
+                "languages": _language_report(coverage),
                 "subtitles": embedded_subs
             })
-            logger.info(f"Keeping movie '{movie_title}' - has embedded subtitles")
+            logger.info(f"Keeping movie '{movie_title}' - required languages covered")
             return
-        
-        bazarr_movie = await _poll_bazarr_movie(bazarr, movie_id)
-        if bazarr_movie:
-            internal_id = bazarr_internal_id(bazarr_movie, "radarrId")
-            providers = await bazarr.get_movie_providers(internal_id)
-            best_match = find_best_provider_match(providers, config.min_score_movie, is_movie=True)
-            if best_match:
-                await log_decision({
-                    "action": "keep",
-                    "reason": "bazarr_provider_available",
-                    "media_type": "movie",
-                    "movie_id": movie_id,
-                    "title": movie_title,
-                    "provider": best_match
-                })
-                logger.info(f"Keeping movie '{movie_title}' - Bazarr provider available: {best_match}")
-                return
-        
-        retry_count = await state_manager.get_retry_count("movie", movie_id)
-        
-        if retry_count >= config.max_retries:
-            await state_manager.mark_whisper_fallback("movie", movie_id)
-            await add_to_whisper_queue({
-                "media_type": "movie",
-                "movie_id": movie_id,
-                "title": movie_title,
-                "file_path": resolved_path
-            })
-            await log_decision({
-                "action": "whisper_fallback",
-                "reason": "max_retries_reached",
-                "media_type": "movie",
-                "movie_id": movie_id,
-                "title": movie_title,
-                "attempts": retry_count
-            })
-            logger.info(f"Movie '{movie_title}' added to Whisper queue after {retry_count} retries")
-            return
-        
-        if config.dry_run:
-            await state_manager.increment_retry("movie", movie_id, release_title, download_id)
-            await log_decision({
-                "action": "reject_dry_run",
-                "reason": "no_subtitles",
-                "media_type": "movie",
-                "movie_id": movie_id,
-                "title": movie_title,
-                "release": release_title,
-                "attempt": retry_count + 1
-            })
-            logger.info(f"[DRY RUN] Would reject movie '{movie_title}' - no subtitles found")
-            return
-        
-        grab_history_id = await radarr.find_grab_history_id(movie_id, download_id, release_title)
-        if grab_history_id:
-            await radarr.mark_failed(grab_history_id)
-            logger.info("Marked release as failed in Radarr history")
-        
-        if movie_file_id:
-            await radarr.delete_movie_file(movie_file_id)
-            logger.info("Deleted movie file from Radarr")
-        
-        await radarr.search_movie(movie_id)
-        logger.info("Triggered new search for movie")
-        
-        await state_manager.increment_retry("movie", movie_id, release_title, download_id)
-        await log_decision({
-            "action": "reject",
-            "reason": "no_subtitles",
-            "media_type": "movie",
-            "movie_id": movie_id,
-            "title": movie_title,
-            "release": release_title,
-            "attempt": retry_count + 1
-        })
-        logger.info(f"Rejected movie '{movie_title}' - no subtitles found, attempt {retry_count + 1}")
+
+        await _reject_or_fallback(
+            media_type="movie",
+            item_id=movie_id,
+            title=movie_title,
+            release_title=release_title,
+            download_id=download_id,
+            resolved_path=resolved_path,
+            coverage=coverage,
+            reject_fn=lambda: _reject_radarr_release(radarr, movie_id, movie_file_id, download_id, release_title),
+            extra={"movie_id": movie_id},
+        )
         
     finally:
         await radarr.close()
@@ -417,10 +424,10 @@ async def process_sonarr_event(event: dict[str, Any]) -> None:
         first_desc = (
             f"{series_title} S{first.get('seasonNumber', 0):02d}E{first.get('episodeNumber', 0):02d}"
         )
-        retry_type = "episodefile" if episode_file_id else "episode"
-        retry_id = episode_file_id or first.get("id")
+        retry_id = first.get("id")
+        episode_ids = [ep.get("id") for ep in monitored_episodes if ep.get("id")]
 
-        has_pt_audio, has_embedded_subs, embedded_subs = await _inspect_media(file_path, media_info)
+        has_pt_audio, _, embedded_subs = await _inspect_media(file_path, media_info)
 
         if has_pt_audio:
             await log_decision({
@@ -434,97 +441,54 @@ async def process_sonarr_event(event: dict[str, Any]) -> None:
             logger.info(f"Keeping '{first_desc}' - has Portuguese audio")
             return
 
-        if has_embedded_subs:
+        coverage = _embedded_language_coverage(embedded_subs)
+        missing = _missing_languages(coverage) if config.require_all_languages else (
+            [] if _languages_satisfied(coverage) else _required_languages()
+        )
+
+        if missing:
+            for ep in monitored_episodes:
+                bazarr_episode = await _poll_bazarr_episode(bazarr, ep.get("id"), series_id)
+                if not bazarr_episode:
+                    continue
+                internal_id = bazarr_internal_id(bazarr_episode, "sonarrEpisodeId")
+                providers = await bazarr.get_episode_providers(internal_id)
+                still_missing = _missing_languages(coverage) if config.require_all_languages else (
+                    [] if _languages_satisfied(coverage) else _required_languages()
+                )
+                if not still_missing:
+                    break
+                _apply_bazarr_coverage(coverage, providers, config.min_score_episode, still_missing)
+                if _languages_satisfied(coverage):
+                    break
+
+        if _languages_satisfied(coverage):
             await log_decision({
                 "action": "keep",
-                "reason": "embedded_subtitles",
+                "reason": _keep_reason(coverage),
                 "media_type": "episode",
                 "episode_id": first.get("id"),
                 "episode_file_id": episode_file_id,
                 "title": first_desc,
+                "languages": _language_report(coverage),
                 "subtitles": embedded_subs
             })
-            logger.info(f"Keeping '{first_desc}' - has embedded subtitles")
+            logger.info(f"Keeping '{first_desc}' - required languages covered")
             return
 
-        for ep in monitored_episodes:
-            bazarr_episode = await _poll_bazarr_episode(bazarr, ep.get("id"), series_id)
-            if not bazarr_episode:
-                continue
-            internal_id = bazarr_internal_id(bazarr_episode, "sonarrEpisodeId")
-            providers = await bazarr.get_episode_providers(internal_id)
-            best_match = find_best_provider_match(providers, config.min_score_episode, is_movie=False)
-            if best_match:
-                await log_decision({
-                    "action": "keep",
-                    "reason": "bazarr_provider_available",
-                    "media_type": "episode",
-                    "episode_id": ep.get("id"),
-                    "title": first_desc,
-                    "provider": best_match
-                })
-                logger.info(f"Keeping '{first_desc}' - Bazarr provider available: {best_match}")
-                return
-
-        retry_count = await state_manager.get_retry_count(retry_type, retry_id)
-        if retry_count >= config.max_retries:
-            await state_manager.mark_whisper_fallback(retry_type, retry_id)
-            await add_to_whisper_queue({
-                "media_type": "episode",
-                "episode_id": first.get("id"),
-                "episode_file_id": episode_file_id,
-                "title": first_desc,
-                "file_path": resolved_path
-            })
-            await log_decision({
-                "action": "whisper_fallback",
-                "reason": "max_retries_reached",
-                "media_type": "episode",
-                "episode_id": first.get("id"),
-                "title": first_desc,
-                "attempts": retry_count
-            })
-            logger.info(f"'{first_desc}' added to Whisper queue after {retry_count} retries")
-            return
-
-        if config.dry_run:
-            await state_manager.increment_retry(retry_type, retry_id, release_title, download_id)
-            await log_decision({
-                "action": "reject_dry_run",
-                "reason": "no_subtitles",
-                "media_type": "episode",
-                "episode_id": first.get("id"),
-                "title": first_desc,
-                "release": release_title,
-                "attempt": retry_count + 1
-            })
-            logger.info(f"[DRY RUN] Would reject '{first_desc}' - no subtitles found")
-            return
-
-        grab_history_id = await sonarr.find_grab_history_id(first.get("id"), download_id, release_title)
-        if grab_history_id:
-            await sonarr.mark_failed(grab_history_id)
-            logger.info("Marked release as failed in Sonarr history")
-
-        if episode_file_id:
-            await sonarr.delete_episode_file(episode_file_id)
-            logger.info("Deleted episode file from Sonarr")
-
-        episode_ids = [ep.get("id") for ep in monitored_episodes if ep.get("id")]
-        await sonarr.search_episode(episode_ids)
-        logger.info("Triggered new search for episode")
-
-        await state_manager.increment_retry(retry_type, retry_id, release_title, download_id)
-        await log_decision({
-            "action": "reject",
-            "reason": "no_subtitles",
-            "media_type": "episode",
-            "episode_id": first.get("id"),
-            "title": first_desc,
-            "release": release_title,
-            "attempt": retry_count + 1
-        })
-        logger.info(f"Rejected '{first_desc}' - no subtitles found, attempt {retry_count + 1}")
+        await _reject_or_fallback(
+            media_type="episode",
+            item_id=retry_id,
+            title=first_desc,
+            release_title=release_title,
+            download_id=download_id,
+            resolved_path=resolved_path,
+            coverage=coverage,
+            reject_fn=lambda: _reject_sonarr_release(
+                sonarr, first.get("id"), episode_file_id, download_id, release_title, episode_ids
+            ),
+            extra={"episode_id": first.get("id"), "episode_file_id": episode_file_id},
+        )
         
     finally:
         await sonarr.close()
@@ -576,50 +540,235 @@ def _iter_provider_candidates(providers: list) -> list[tuple[str, dict]]:
     return candidates
 
 
+def _parse_score(match: dict) -> int:
+    score = match.get("score", match.get("score_without_hash", 0))
+    if isinstance(score, str):
+        try:
+            score = int(score.replace("%", ""))
+        except ValueError:
+            score = 0
+    try:
+        return int(score)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _provider_release(match: dict) -> str:
+    release = match.get("release") or match.get("title") or ""
+    if not release and isinstance(match.get("release_info"), list):
+        release = " ".join(str(part) for part in match["release_info"])
+    return str(release)
+
+
+def _classified_provider_language(match: dict) -> str:
+    for token in _language_tokens(match):
+        classified = classify_subtitle_language(token)
+        if classified:
+            return classified
+        lowered = token.lower()
+        if "english" in lowered:
+            return "en"
+        if "portuguese" in lowered or "brazil" in lowered:
+            return "pt-BR"
+    return ""
+
+
+def _is_forced_match(match: dict) -> bool:
+    title = str(match.get("release", match.get("release_info", match.get("title", "")))).lower()
+    return _as_bool(match.get("forced", False)) or "forced" in title
+
+
 def find_best_provider_match(
     providers: list[dict],
     min_score: int,
-    is_movie: bool = True
+    is_movie: bool = True,
+    language: Optional[str] = None,
 ) -> Optional[dict]:
     """Find the best matching subtitle from providers, excluding whisperai and forced."""
     best_match = None
     best_score = 0
-    acceptable = {"english", "portuguese", "en", "eng", "pt", "por", "pb", "pob", "pt-br"}
-    
+    acceptable = {"english", "portuguese", "en", "eng", "pt", "por", "pb", "pob", "pt-br", "pt-pt"}
+
     for provider_name, match in _iter_provider_candidates(providers):
         if "whisper" in provider_name:
             continue
-        
-        title = str(match.get("release", match.get("release_info", match.get("title", "")))).lower()
-        if _as_bool(match.get("forced", False)) or "forced" in title:
+        if _is_forced_match(match):
             continue
-        
+
         tokens = _language_tokens(match)
-        if not tokens.intersection(acceptable):
+        classified = _classified_provider_language(match)
+        if language:
+            if classified != language:
+                continue
+        elif not tokens.intersection(acceptable) and not classified:
             continue
-        
-        score = match.get("score", match.get("score_without_hash", 0))
-        if isinstance(score, str):
-            try:
-                score = int(score.replace("%", ""))
-            except ValueError:
-                score = 0
-        try:
-            score = int(score)
-        except (TypeError, ValueError):
-            score = 0
-        
+
+        score = _parse_score(match)
         if score >= min_score and score > best_score:
             best_score = score
-            language = next(iter(tokens), "")
-            release = match.get("release") or match.get("title") or ""
-            if not release and isinstance(match.get("release_info"), list):
-                release = " ".join(str(part) for part in match["release_info"])
             best_match = {
                 "provider": provider_name,
-                "language": language,
+                "language": next(iter(tokens), classified),
                 "score": score,
-                "release": release
+                "release": _provider_release(match),
             }
-    
+
     return best_match
+
+
+def _apply_bazarr_coverage(
+    coverage: dict[str, Any],
+    providers: list,
+    min_score: int,
+    missing: list[str],
+) -> None:
+    for lang in missing:
+        if coverage.get(lang):
+            continue
+        match = find_best_provider_match(providers, min_score, language=lang)
+        if match:
+            coverage[lang] = {
+                "source": "bazarr",
+                "provider": match.get("provider", ""),
+                "score": match.get("score", 0),
+                "language": match.get("language", lang),
+            }
+
+
+def _keep_reason(coverage: dict[str, Any]) -> str:
+    covered = [coverage.get(lang) for lang in _required_languages() if coverage.get(lang)]
+    sources = {item.get("source") for item in covered if isinstance(item, dict)}
+    if not config.require_all_languages:
+        if "embedded" in sources and "bazarr" not in sources:
+            return "embedded_subtitles"
+        if "bazarr" in sources and "embedded" not in sources:
+            return "bazarr_provider_available"
+        return "languages_covered" if sources else "embedded_subtitles"
+    if sources == {"embedded"}:
+        return "embedded_subtitles"
+    if sources == {"bazarr"}:
+        return "bazarr_provider_available"
+    return "languages_covered"
+
+
+async def _reject_radarr_release(
+    radarr: RadarrClient,
+    movie_id: int,
+    movie_file_id: Optional[int],
+    download_id: str,
+    release_title: str,
+) -> None:
+    grab_history_id = await radarr.find_grab_history_id(movie_id, download_id, release_title)
+    if grab_history_id:
+        await radarr.mark_failed(grab_history_id)
+        logger.info("Marked release as failed in Radarr history")
+    if movie_file_id:
+        await radarr.delete_movie_file(movie_file_id)
+        logger.info("Deleted movie file from Radarr")
+    await radarr.search_movie(movie_id)
+    logger.info("Triggered new search for movie")
+
+
+async def _reject_sonarr_release(
+    sonarr: SonarrClient,
+    episode_id: int,
+    episode_file_id: Optional[int],
+    download_id: str,
+    release_title: str,
+    episode_ids: list[int],
+) -> None:
+    grab_history_id = await sonarr.find_grab_history_id(episode_id, download_id, release_title)
+    if grab_history_id:
+        await sonarr.mark_failed(grab_history_id)
+        logger.info("Marked release as failed in Sonarr history")
+    if episode_file_id:
+        await sonarr.delete_episode_file(episode_file_id)
+        logger.info("Deleted episode file from Sonarr")
+    await sonarr.search_episode(episode_ids)
+    logger.info("Triggered new search for episode")
+
+
+async def _reject_or_fallback(
+    *,
+    media_type: str,
+    item_id: int,
+    title: str,
+    release_title: str,
+    download_id: str,
+    resolved_path: str,
+    coverage: dict[str, Any],
+    reject_fn,
+    extra: Optional[dict[str, Any]] = None,
+) -> None:
+    extra = extra or {}
+    languages = _language_report(coverage)
+    retry_type = "movie" if media_type == "movie" else "episode"
+    retry_count = await state_manager.get_retry_count(retry_type, item_id)
+    english_ok = _english_covered(coverage)
+    pt_missing = _pt_br_missing(coverage)
+    reject_reason = "missing_pt_br" if english_ok and pt_missing and config.require_all_languages else "no_subtitles"
+
+    if retry_count >= config.max_retries:
+        if config.require_all_languages and english_ok and pt_missing:
+            await log_decision({
+                "action": "keep",
+                "reason": "keep_pt_br_via_translation",
+                "media_type": media_type,
+                "title": title,
+                "attempts": retry_count,
+                "languages": languages,
+                **extra,
+            })
+            logger.info(
+                f"Keeping '{title}' after {retry_count} retries - English covered, PT-BR via Bazarr translation"
+            )
+            return
+
+        await state_manager.mark_whisper_fallback(retry_type, item_id)
+        whisper_item = {
+            "media_type": media_type,
+            "title": title,
+            "file_path": resolved_path,
+            **extra,
+        }
+        await add_to_whisper_queue(whisper_item)
+        await log_decision({
+            "action": "whisper_fallback",
+            "reason": "max_retries_reached",
+            "media_type": media_type,
+            "title": title,
+            "attempts": retry_count,
+            "languages": languages,
+            **extra,
+        })
+        logger.info(f"'{title}' added to Whisper queue after {retry_count} retries")
+        return
+
+    if config.dry_run:
+        await state_manager.increment_retry(retry_type, item_id, release_title, download_id)
+        await log_decision({
+            "action": "reject_dry_run",
+            "reason": reject_reason,
+            "media_type": media_type,
+            "title": title,
+            "release": release_title,
+            "attempt": retry_count + 1,
+            "languages": languages,
+            **extra,
+        })
+        logger.info(f"[DRY RUN] Would reject '{title}' - {reject_reason}")
+        return
+
+    await reject_fn()
+    await state_manager.increment_retry(retry_type, item_id, release_title, download_id)
+    await log_decision({
+        "action": "reject",
+        "reason": reject_reason,
+        "media_type": media_type,
+        "title": title,
+        "release": release_title,
+        "attempt": retry_count + 1,
+        "languages": languages,
+        **extra,
+    })
+    logger.info(f"Rejected '{title}' - {reject_reason}, attempt {retry_count + 1}")

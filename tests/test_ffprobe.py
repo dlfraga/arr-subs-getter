@@ -13,6 +13,7 @@ from src.ffprobe import (
     check_webhook_mediainfo_audio,
     check_webhook_mediainfo_subtitles,
     normalize_language,
+    classify_subtitle_language,
 )
 
 
@@ -31,6 +32,8 @@ class TestLanguageDetection:
         assert is_acceptable_language("pb")
         assert is_acceptable_language("pob")
         assert is_acceptable_language("portuguese")
+        assert is_acceptable_language("pt-pt")
+        assert is_acceptable_language("pt-PT")
 
     def test_other_languages_not_acceptable(self):
         assert not is_acceptable_language("es")
@@ -45,6 +48,15 @@ class TestLanguageDetection:
         assert is_portuguese_audio("pb")
         assert not is_portuguese_audio("en")
         assert not is_portuguese_audio("eng")
+
+    def test_classifies_required_languages(self):
+        assert classify_subtitle_language("eng") == "en"
+        assert classify_subtitle_language("en") == "en"
+        assert classify_subtitle_language("por") == "pt-BR"
+        assert classify_subtitle_language("pob") == "pt-BR"
+        assert classify_subtitle_language("pt-BR") == "pt-BR"
+        assert classify_subtitle_language("pt-PT") == "pt-BR"
+        assert classify_subtitle_language("spa") == ""
 
 
 class TestFFprobePortugueseAudio:

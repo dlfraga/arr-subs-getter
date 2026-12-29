@@ -78,6 +78,20 @@ class Config:
     @property
     def excluded_tags(self) -> list:
         return os.environ.get("EXCLUDED_TAGS", "anime").lower().split(",")
+
+    @property
+    def required_languages(self) -> list:
+        raw = os.environ.get("REQUIRED_LANGUAGES", "en,pt-BR")
+        languages = []
+        for part in raw.split(","):
+            normalized = canonicalize_required_language(part)
+            if normalized and normalized not in languages:
+                languages.append(normalized)
+        return languages or ["en", "pt-BR"]
+
+    @property
+    def require_all_languages(self) -> bool:
+        return os.environ.get("REQUIRE_ALL_LANGUAGES", "true").lower() == "true"
     
     @property
     def config_path(self) -> str:
@@ -98,6 +112,18 @@ class Config:
     @property
     def whisper_queue(self) -> str:
         return f"{self.config_path}/whisper_queue.jsonl"
+
+
+def canonicalize_required_language(value: str) -> str:
+    token = (value or "").strip().lower().replace("_", "-")
+    if token in {"en", "eng", "english"}:
+        return "en"
+    if token in {
+        "pt", "pt-br", "por", "pob", "pb", "pt-pt",
+        "portuguese", "brazilian", "portuguese-brazil",
+    }:
+        return "pt-BR"
+    return value.strip()
 
 
 config = Config()
