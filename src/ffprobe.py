@@ -75,6 +75,20 @@ def is_portuguese_audio(lang: str) -> bool:
     return any(token in PORTUGUESE_CODES for token in split_languages(normalized))
 
 
+def is_full_dialogue_subtitle(stream: dict[str, Any]) -> bool:
+    """True for full dialogue tracks. Forced and commentary tracks are ignored."""
+    tags = stream.get("tags", {}) or {}
+    title = str(tags.get("title", "")).lower()
+    disposition = stream.get("disposition", {}) or {}
+    if disposition.get("forced", 0) == 1 or "forced" in title:
+        return False
+    if disposition.get("comment", 0) == 1:
+        return False
+    if "commentary" in title or "comentário" in title or "comentario" in title:
+        return False
+    return True
+
+
 def classify_subtitle_language(lang: str) -> str:
     """Map a subtitle language tag to en, pt-BR, or empty."""
     tokens = split_languages(lang) or [normalize_language(lang)]
@@ -123,12 +137,9 @@ async def has_acceptable_embedded_subtitles(file_path: str) -> tuple[bool, list[
         
         tags = stream.get("tags", {})
         lang = tags.get("language", "")
-        title = tags.get("title", "").lower()
+        title = tags.get("title", "")
         
-        disposition = stream.get("disposition", {})
-        is_forced = disposition.get("forced", 0) == 1 or "forced" in title
-        
-        if is_forced:
+        if not is_full_dialogue_subtitle(stream):
             continue
         
         classified = classify_subtitle_language(lang)

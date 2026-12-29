@@ -96,6 +96,47 @@ class TestFFprobeEmbeddedSubtitles:
             assert has_subs is False
 
     @pytest.mark.asyncio
+    async def test_excludes_commentary_and_keeps_hearing_impaired(self):
+        probe_output = {
+            "streams": [
+                {
+                    "index": 2,
+                    "codec_type": "subtitle",
+                    "codec_name": "subrip",
+                    "disposition": {"forced": 0, "comment": 0},
+                    "tags": {"language": "eng", "title": "Director Commentary"},
+                },
+                {
+                    "index": 3,
+                    "codec_type": "subtitle",
+                    "codec_name": "subrip",
+                    "disposition": {"forced": 0, "comment": 1},
+                    "tags": {"language": "eng", "title": "English"},
+                },
+                {
+                    "index": 4,
+                    "codec_type": "subtitle",
+                    "codec_name": "subrip",
+                    "disposition": {"forced": 0, "comment": 0},
+                    "tags": {"language": "por", "title": "Comentário"},
+                },
+                {
+                    "index": 5,
+                    "codec_type": "subtitle",
+                    "codec_name": "subrip",
+                    "disposition": {"forced": 0, "hearing_impaired": 1},
+                    "tags": {"language": "eng", "title": "English SDH"},
+                },
+            ]
+        }
+        with patch("src.ffprobe.run_ffprobe", return_value=probe_output):
+            has_subs, subs = await has_acceptable_embedded_subtitles("/test/file.mkv")
+            assert has_subs is True
+            assert len(subs) == 1
+            assert subs[0]["index"] == 5
+            assert subs[0]["language"] == "eng"
+
+    @pytest.mark.asyncio
     async def test_detects_portuguese_subtitles(self):
         probe_output = {
             "streams": [

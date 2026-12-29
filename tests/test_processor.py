@@ -357,6 +357,8 @@ class TestRadarrProcessing:
             mock_bazarr.get_movie_by_radarr_id.return_value = {"id": 1, "radarrId": 123}
             mock_bazarr.get_movie_providers.return_value = []
             mock_bazarr.close = AsyncMock()
+            mock_radarr.get_releases.return_value = [_approved_alternative()]
+            mock_radarr.get_blocklist.return_value = []
             
             mock_state = AsyncMock()
             mock_state.get_retry_count.return_value = 0
@@ -539,6 +541,9 @@ class TestLiveRejectFlow:
             }
             mock_radarr.get_tag_labels.return_value = []
             mock_radarr.find_grab_history_id.return_value = 999
+            mock_radarr.get_releases.return_value = [_approved_alternative()]
+            mock_radarr.get_blocklist.return_value = []
+            mock_radarr.get_queue.return_value = [{"movieId": 123}]
             mock_radarr.close = AsyncMock()
 
             mock_bazarr = AsyncMock()
@@ -555,7 +560,9 @@ class TestLiveRejectFlow:
             mock_bazarr.get_movie_providers.assert_awaited_with(7)
             mock_radarr.mark_failed.assert_awaited_with(999)
             mock_radarr.delete_movie_file.assert_awaited_with(456)
-            mock_radarr.search_movie.assert_awaited_with(123)
+            mock_radarr.set_movie_monitored.assert_awaited_with(123, True)
+            mock_radarr.grab_release.assert_awaited_with("alt-guid", 3)
+            mock_radarr.search_movie.assert_not_called()
 
             state_file = os.path.join(temp_config_dir, "state.json")
             assert os.path.exists(state_file)
@@ -598,6 +605,19 @@ class TestSonarrWebhookType:
             mock_sonarr.mark_failed.assert_not_called()
 
 
+def _approved_alternative(title="Test.Movie.2024.1080p.WEB.x264", guid="alt-guid", indexer_id=3):
+    return {
+        "title": title,
+        "guid": guid,
+        "indexerId": indexer_id,
+        "approved": True,
+        "rejected": False,
+        "customFormatScore": 100,
+        "qualityWeight": 50,
+        "rejections": [],
+    }
+
+
 def _movie_mocks():
     mock_radarr = AsyncMock()
     mock_radarr.get_movie.return_value = {
@@ -608,6 +628,11 @@ def _movie_mocks():
     }
     mock_radarr.get_tag_labels.return_value = []
     mock_radarr.find_grab_history_id.return_value = 999
+    mock_radarr.get_releases.return_value = [_approved_alternative()]
+    mock_radarr.get_blocklist.return_value = []
+    mock_radarr.get_queue.return_value = [{"movieId": 123}]
+    mock_radarr.grab_release.return_value = {}
+    mock_radarr.set_movie_monitored.return_value = {"id": 123, "monitored": True}
     mock_radarr.close = AsyncMock()
     mock_bazarr = AsyncMock()
     mock_bazarr.sync_movies = AsyncMock()
@@ -769,7 +794,8 @@ class TestRequiredLanguages:
         assert decision["languages"]["pt-BR"] == "missing"
         mock_radarr.mark_failed.assert_awaited_with(999)
         mock_radarr.delete_movie_file.assert_awaited_with(456)
-        mock_radarr.search_movie.assert_awaited_with(123)
+        mock_radarr.grab_release.assert_awaited_with("alt-guid", 3)
+        mock_radarr.search_movie.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_pt_only_embedded_and_en_from_bazarr(self, temp_config_dir, radarr_download_event):
@@ -878,6 +904,11 @@ class TestRequiredLanguages:
         mock_sonarr.get_tag_labels.return_value = []
         mock_sonarr.get_episode.return_value = {"id": 200, "monitored": True}
         mock_sonarr.find_grab_history_id.return_value = 55
+        mock_sonarr.get_releases.return_value = [
+            _approved_alternative("Test.Series.S01E05.1080p.BluRay.x264", "ep-guid", 4)
+        ]
+        mock_sonarr.get_blocklist.return_value = []
+        mock_sonarr.get_queue.return_value = [{"episodeId": 200}]
         mock_sonarr.close = AsyncMock()
         mock_bazarr = AsyncMock()
         mock_bazarr.sync_series = AsyncMock()
@@ -894,7 +925,214 @@ class TestRequiredLanguages:
              patch("asyncio.sleep", new_callable=AsyncMock):
             await process_sonarr_event(sonarr_download_event)
 
+        mock_sonarr.delete_episode_file.assert_awaited()
         with open(os.path.join(temp_config_dir, "state.json")) as f:
             state = json.load(f)
         assert "episode:200" in state
+        assert state["episode:200"]["attempts"] == 1
         assert "episodefile:300" not in state
+
+
+class TestSafeRejectPath:
+    @pytest.mark.asyncio
+    async def test_no_alternative_keeps_file_without_delete(
+        self, temp_config_dir, radarr_download_event
+    ):
+        from src.processor import process_radarr_event
+
+        radarr_download_event["source"] = "radarr"
+        radarr_download_event["movieFile"]["mediaInfo"]["subtitles"] = "eng"
+        mock_radarr, mock_bazarr = _movie_mocks()
+        mock_radarr.get_releases.return_value = [
+            {
+                "title": "Test.Movie.2024.1080p.BluRay.x264",
+                "guid": "current-guid",
+                "indexerId": 1,
+                "approved": True,
+            }
+        ]
+
+        with patch.dict(os.environ, {
+            "CONFIG_PATH": temp_config_dir,
+            "DRY_RUN": "false",
+            "BAZARR_SYNC_WAIT_SECONDS": "0",
+        }), patch("src.processor.RadarrClient", return_value=mock_radarr), \
+             patch("src.processor.BazarrClient", return_value=mock_bazarr), \
+             patch("asyncio.sleep", new_callable=AsyncMock), \
+             patch("src.processor.add_to_whisper_queue", new_callable=AsyncMock) as mock_whisper, \
+             patch("src.processor.log_decision", new_callable=AsyncMock) as mock_log:
+            await process_radarr_event(radarr_download_event)
+
+        decision = mock_log.call_args[0][0]
+        assert decision["action"] == "keep"
+        assert decision["reason"] == "keep_no_alternative"
+        assert decision["note"] == "keep_pt_br_via_translation"
+        mock_radarr.mark_failed.assert_not_called()
+        mock_radarr.delete_movie_file.assert_not_called()
+        mock_radarr.grab_release.assert_not_called()
+        mock_whisper.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_no_alternative_missing_english_queues_whisper(
+        self, temp_config_dir, radarr_download_event
+    ):
+        from src.processor import process_radarr_event
+
+        radarr_download_event["source"] = "radarr"
+        mock_radarr, mock_bazarr = _movie_mocks()
+        mock_radarr.get_releases.return_value = []
+
+        with patch.dict(os.environ, {
+            "CONFIG_PATH": temp_config_dir,
+            "DRY_RUN": "false",
+            "BAZARR_SYNC_WAIT_SECONDS": "0",
+        }), patch("src.processor.RadarrClient", return_value=mock_radarr), \
+             patch("src.processor.BazarrClient", return_value=mock_bazarr), \
+             patch("asyncio.sleep", new_callable=AsyncMock), \
+             patch("src.processor.add_to_whisper_queue", new_callable=AsyncMock) as mock_whisper, \
+             patch("src.processor.log_decision", new_callable=AsyncMock) as mock_log:
+            await process_radarr_event(radarr_download_event)
+
+        decision = mock_log.call_args[0][0]
+        assert decision["reason"] == "keep_no_alternative"
+        mock_radarr.delete_movie_file.assert_not_called()
+        mock_whisper.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_alternative_path_delete_remonitor_then_direct_grab(
+        self, temp_config_dir, radarr_download_event
+    ):
+        from src.processor import process_radarr_event
+
+        radarr_download_event["source"] = "radarr"
+        mock_radarr, mock_bazarr = _movie_mocks()
+        call_order = []
+
+        def track(name):
+            def _inner(*args, **kwargs):
+                call_order.append(name)
+                return {"id": 123, "monitored": True} if name == "remonitor" else {}
+            return _inner
+
+        mock_radarr.mark_failed.side_effect = track("mark_failed")
+        mock_radarr.delete_movie_file.side_effect = track("delete")
+        mock_radarr.set_movie_monitored.side_effect = track("remonitor")
+        mock_radarr.grab_release.side_effect = track("grab")
+        mock_radarr.get_movie.side_effect = [
+            {"id": 123, "title": "Test Movie", "monitored": True, "tags": []},
+            {"id": 123, "title": "Test Movie", "monitored": True, "tags": []},
+        ]
+
+        with patch.dict(os.environ, {
+            "CONFIG_PATH": temp_config_dir,
+            "DRY_RUN": "false",
+            "BAZARR_SYNC_WAIT_SECONDS": "0",
+        }), patch("src.processor.RadarrClient", return_value=mock_radarr), \
+             patch("src.processor.BazarrClient", return_value=mock_bazarr), \
+             patch("asyncio.sleep", new_callable=AsyncMock), \
+             patch("src.processor.log_decision", new_callable=AsyncMock) as mock_log:
+            await process_radarr_event(radarr_download_event)
+
+        assert call_order == ["mark_failed", "delete", "remonitor", "grab"]
+        mock_radarr.search_movie.assert_not_called()
+        decision = mock_log.call_args[0][0]
+        assert decision["action"] == "reject"
+        assert decision["grabbed"] is True
+
+    @pytest.mark.asyncio
+    async def test_grab_failure_falls_back_and_logs_grab_failed(
+        self, temp_config_dir, radarr_download_event
+    ):
+        from src.processor import process_radarr_event
+
+        radarr_download_event["source"] = "radarr"
+        mock_radarr, mock_bazarr = _movie_mocks()
+        mock_radarr.grab_release.side_effect = RuntimeError("indexer refused")
+        mock_radarr.get_queue.return_value = []
+
+        with patch.dict(os.environ, {
+            "CONFIG_PATH": temp_config_dir,
+            "DRY_RUN": "false",
+            "BAZARR_SYNC_WAIT_SECONDS": "0",
+        }), patch("src.processor.RadarrClient", return_value=mock_radarr), \
+             patch("src.processor.BazarrClient", return_value=mock_bazarr), \
+             patch("asyncio.sleep", new_callable=AsyncMock), \
+             patch("src.processor.log_decision", new_callable=AsyncMock) as mock_log:
+            await process_radarr_event(radarr_download_event)
+
+        mock_radarr.delete_movie_file.assert_awaited()
+        mock_radarr.search_movie.assert_awaited_with(123)
+        reasons = [call.args[0]["reason"] for call in mock_log.call_args_list]
+        assert "grab_failed" in reasons
+
+    @pytest.mark.asyncio
+    async def test_sonarr_no_alternative_and_direct_grab(
+        self, temp_config_dir, sonarr_download_event
+    ):
+        from src.processor import process_sonarr_event
+
+        sonarr_download_event["source"] = "sonarr"
+        mock_sonarr = AsyncMock()
+        mock_sonarr.get_series.return_value = {
+            "id": 100,
+            "title": "Test Series",
+            "seriesType": "standard",
+            "monitored": True,
+            "tags": []
+        }
+        mock_sonarr.get_tag_labels.return_value = []
+        mock_sonarr.get_episode.return_value = {"id": 200, "monitored": True}
+        mock_sonarr.find_grab_history_id.return_value = 55
+        mock_sonarr.get_releases.return_value = []
+        mock_sonarr.get_blocklist.return_value = []
+        mock_sonarr.close = AsyncMock()
+        mock_bazarr = AsyncMock()
+        mock_bazarr.sync_series = AsyncMock()
+        mock_bazarr.get_episode_by_sonarr_id.return_value = {"id": 9, "sonarrEpisodeId": 200}
+        mock_bazarr.get_episode_providers.return_value = []
+        mock_bazarr.close = AsyncMock()
+
+        with patch.dict(os.environ, {
+            "CONFIG_PATH": temp_config_dir,
+            "DRY_RUN": "false",
+            "BAZARR_SYNC_WAIT_SECONDS": "0",
+        }), patch("src.processor.SonarrClient", return_value=mock_sonarr), \
+             patch("src.processor.BazarrClient", return_value=mock_bazarr), \
+             patch("asyncio.sleep", new_callable=AsyncMock), \
+             patch("src.processor.log_decision", new_callable=AsyncMock) as mock_log:
+            await process_sonarr_event(sonarr_download_event)
+
+        assert mock_log.call_args[0][0]["reason"] == "keep_no_alternative"
+        mock_sonarr.delete_episode_file.assert_not_called()
+
+        mock_sonarr.get_releases.return_value = [
+            _approved_alternative("Test.Series.S01E05.1080p.BluRay.x264", "ep-guid", 4)
+        ]
+        mock_sonarr.get_queue.return_value = [{"episodeId": 200}]
+        call_order = []
+
+        def track(name):
+            def _inner(*args, **kwargs):
+                call_order.append(name)
+                return [] if name == "remonitor" else {}
+            return _inner
+
+        mock_sonarr.mark_failed.side_effect = track("mark_failed")
+        mock_sonarr.delete_episode_file.side_effect = track("delete")
+        mock_sonarr.set_episodes_monitored.side_effect = track("remonitor")
+        mock_sonarr.grab_release.side_effect = track("grab")
+
+        with patch.dict(os.environ, {
+            "CONFIG_PATH": temp_config_dir,
+            "DRY_RUN": "false",
+            "BAZARR_SYNC_WAIT_SECONDS": "0",
+        }), patch("src.processor.SonarrClient", return_value=mock_sonarr), \
+             patch("src.processor.BazarrClient", return_value=mock_bazarr), \
+             patch("asyncio.sleep", new_callable=AsyncMock), \
+             patch("src.processor.log_decision", new_callable=AsyncMock):
+            await process_sonarr_event(sonarr_download_event)
+
+        assert call_order == ["mark_failed", "delete", "remonitor", "grab"]
+        mock_sonarr.set_episodes_monitored.assert_awaited_with([200], True)
+        mock_sonarr.grab_release.assert_awaited_with("ep-guid", 4)
+        mock_sonarr.search_episode.assert_not_called()

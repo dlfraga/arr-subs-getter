@@ -8,7 +8,7 @@ A lightweight, production-ready Python webhook service for Unraid that validates
 - **Embedded subtitle detection** via `ffprobe` (English and Portuguese, including `pt-PT`, non-forced)
 - **Per-language coverage** for English and PT-BR, evaluated independently
 - **Bazarr+ v2.8.2 provider integration** only for languages not already covered by embedded tracks
-- **Automatic reject/blocklist/re-search** workflow with configurable retry cap
+- **Safe reject path** that keeps the current file when no approved alternative exists, and otherwise blocklists, re-monitors, and grabs a replacement directly
 - **Whisper fallback queue** when English is still missing after retries
 - **PT-BR translation keep** when English is covered, PT-BR is not, and retries are exhausted
 - **Skip rules** for anime, excluded tags, Portuguese audio, and unmonitored items
@@ -149,8 +149,10 @@ For each imported movie or episode:
 
 2. **Step A - Embedded subtitles**:
    - Run `ffprobe` on the media file
-   - English is covered by a non-forced English track (text or image-based)
-   - PT-BR is covered by a non-forced Portuguese track (`por`, `pt`, `pob`, `pt-BR`, Brazilian, or Iberian `pt-PT`)
+   - English is covered by a full-dialogue English track (text or image-based)
+   - PT-BR is covered by a full-dialogue Portuguese track (`por`, `pt`, `pob`, `pt-BR`, Brazilian, or Iberian `pt-PT`)
+   - Forced tracks and commentary tracks (`commentary` / `comentário`, or the comment disposition) are ignored
+   - Hearing-impaired / SDH tracks still count
    - If every required language is already embedded → **KEEP** (Bazarr is not queried)
 
 3. **Step B - Bazarr+ providers**:
@@ -162,17 +164,20 @@ For each imported movie or episode:
 
 4. **Step C - Reject with retry cap**:
    - Retry state is stored per movie id or episode id
-   - If English is not covered and `attempts < MAX_RETRIES`:
-     - Mark release as failed/blocklist
-     - Delete imported file
-     - Trigger new search
-   - If English is not covered and `attempts >= MAX_RETRIES`:
-     - **KEEP** file, mark for Whisper fallback
-   - If English is covered but PT-BR is not and `attempts < MAX_RETRIES`:
-     - Same blocklist/re-search path, looking for a release that also has PT-BR
-   - If English is covered but PT-BR is not and `attempts >= MAX_RETRIES`:
-     - **KEEP** the release with reason `keep_pt_br_via_translation` so Bazarr can translate PT-BR from English
-     - Do not queue Whisper
+   - After `attempts >= MAX_RETRIES`, **KEEP** the current file (Whisper if English is missing, otherwise `keep_pt_br_via_translation`)
+   - Before rejecting, search Radarr/Sonarr for an approved alternative release that is not the current grab and not already blocklisted
+   - If no approved alternative exists:
+     - **KEEP** the current file with reason `keep_no_alternative`
+     - Do not delete or blocklist
+     - If English is covered and only PT-BR is missing, note PT-BR via translation
+     - If English is missing, add the item to the Whisper fallback queue
+   - If an approved alternative exists and `attempts < MAX_RETRIES`:
+     - Mark the current release as failed/blocklist
+     - Delete the imported file
+     - Set the movie or episode monitored again
+     - Grab the best approved alternative directly (`POST /api/v3/release`)
+     - Fall back to `MoviesSearch` / `EpisodeSearch` only if the direct grab fails
+     - If the grab fails and nothing is queued for that item, log `grab_failed`
 
 Each decision records per-language detail in `decisions.log` and `/status` `recent_decisions`: for `en` and `pt-BR`, the source is an embedded track (`index`/`codec`), a Bazarr provider (`provider`/`score`), or `missing`.
 

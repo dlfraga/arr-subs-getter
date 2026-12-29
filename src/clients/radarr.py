@@ -96,3 +96,77 @@ class RadarrClient:
         ) as resp:
             resp.raise_for_status()
             return await resp.json()
+
+    async def get_releases(self, movie_id: int) -> list[dict[str, Any]]:
+        session = await self._get_session()
+        timeout = aiohttp.ClientTimeout(total=120)
+        async with session.get(
+            f"{self.url}/api/v3/release",
+            params={"movieId": movie_id},
+            headers=self.headers,
+            timeout=timeout,
+        ) as resp:
+            resp.raise_for_status()
+            data = await resp.json()
+            return data if isinstance(data, list) else []
+
+    async def grab_release(self, guid: str, indexer_id: int) -> dict[str, Any]:
+        session = await self._get_session()
+        async with session.post(
+            f"{self.url}/api/v3/release",
+            headers=self.headers,
+            json={"guid": guid, "indexerId": indexer_id},
+        ) as resp:
+            resp.raise_for_status()
+            if resp.content_type and "json" in resp.content_type:
+                return await resp.json()
+            return {}
+
+    async def set_movie_monitored(self, movie_id: int, monitored: bool = True) -> dict[str, Any]:
+        movie = await self.get_movie(movie_id)
+        movie["monitored"] = monitored
+        session = await self._get_session()
+        async with session.put(
+            f"{self.url}/api/v3/movie/{movie_id}",
+            headers=self.headers,
+            json=movie,
+        ) as resp:
+            resp.raise_for_status()
+            return await resp.json()
+
+    async def get_blocklist(self) -> list[dict[str, Any]]:
+        session = await self._get_session()
+        records: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            async with session.get(
+                f"{self.url}/api/v3/blocklist",
+                params={"page": page, "pageSize": 200},
+                headers=self.headers,
+            ) as resp:
+                resp.raise_for_status()
+                data = await resp.json()
+            if isinstance(data, list):
+                return data
+            batch = data.get("records", []) if isinstance(data, dict) else []
+            records.extend(batch)
+            total = data.get("totalRecords", len(records)) if isinstance(data, dict) else len(records)
+            if not batch or len(records) >= total:
+                break
+            page += 1
+        return records
+
+    async def get_queue(self) -> list[dict[str, Any]]:
+        session = await self._get_session()
+        async with session.get(
+            f"{self.url}/api/v3/queue",
+            params={"page": 1, "pageSize": 200},
+            headers=self.headers,
+        ) as resp:
+            resp.raise_for_status()
+            data = await resp.json()
+            if isinstance(data, list):
+                return data
+            if isinstance(data, dict):
+                return data.get("records", [])
+            return []
