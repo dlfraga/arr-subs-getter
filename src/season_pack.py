@@ -196,6 +196,16 @@ async def handle_sonarr_pack_event(
             matched, event, sonarr, series_id, season_number, series_title, download_id, release_title,
             change_step=False,
         )
+        if matched.get("step") in {"before_grab", "grabbed", "downloading", "downloaded", "importing"}:
+            await _refresh_replace_episode_ids(sonarr, matched)
+            if matched.get("step") == "importing":
+                late_ids = [
+                    int(ep["id"]) for ep in (event.get("episodes") or [])
+                    if ep.get("id") and int(ep["id"]) in set(matched.get("replace_episode_ids") or [])
+                ]
+                if late_ids:
+                    matched["late_pack_episode_ids"] = sorted(set(matched.get("late_pack_episode_ids") or []) | set(late_ids))
+                    _save_pack_job(matched)
         return True
 
     collecting = matched if matched and matched.get("step") == "collecting" else None
@@ -557,11 +567,31 @@ async def _episode_import_download_id(sonarr: SonarrClient, episode_id: int) -> 
     except Exception as exc:
         logger.warning(f"Could not read import history for episode {episode_id}: {exc}")
         return ""
-    download_id = ""
+    newest = None
+    newest_date = None
     for row in rows or []:
-        if isinstance(row, dict) and _history_event(row) == "downloadfolderimported" and row.get("downloadId"):
-            download_id = str(row["downloadId"])
-    return download_id
+        if not isinstance(row, dict) or _history_event(row) != "downloadfolderimported" or not row.get("downloadId"):
+            continue
+        stamp = _parse_time(row.get("date"))
+        if newest is None:
+            newest = row
+            newest_date = stamp
+            continue
+        if stamp and (newest_date is None or stamp > newest_date):
+            newest = row
+            newest_date = stamp
+    return str(newest.get("downloadId")) if newest else ""
+
+
+async def _refresh_replace_episode_ids(sonarr: SonarrClient, job: dict[str, Any]) -> list[int]:
+    replace_ids = await _original_pack_episode_ids(sonarr, job)
+    job["replace_episode_ids"] = replace_ids
+    job["pack_episode_numbers"] = [
+        int((job.get("episodes") or {}).get(str(episode_id), {}).get("episode_number") or 0)
+        for episode_id in replace_ids
+    ]
+    _save_pack_job(job)
+    return replace_ids
 
 
 async def _original_pack_episode_ids(sonarr: SonarrClient, job: dict[str, Any]) -> list[int]:
@@ -578,9 +608,13 @@ async def _original_pack_episode_ids(sonarr: SonarrClient, job: dict[str, Any]) 
             logger.warning(f"Could not refresh episode {episode_id} before pack swap: {exc}")
             current = {}
         file_id = current.get("episodeFileId") or episode.get("episode_file_id")
-        if current and current.get("hasFile") is False:
-            continue
         imported_from = await _episode_import_download_id(sonarr, int(episode_id))
+        if current and current.get("hasFile") is False and imported_from and imported_from not in {original, job.get("replacement_download_id") or ""}:
+            continue
+        replacement = job.get("replacement_download_id") or ""
+        if imported_from and replacement and imported_from == replacement:
+            chosen.append(int(episode_id))
+            continue
         if imported_from and original and imported_from != original:
             continue
         if not imported_from and file_id and episode.get("episode_file_id") and file_id != episode.get("episode_file_id"):
@@ -961,79 +995,58 @@ async def _replacement_queue_rows(sonarr: SonarrClient, job: dict[str, Any]) -> 
     ]
 
 
-async def _hold_replacement_download(
-    sonarr: SonarrClient,
-    job: dict[str, Any],
-    rows: list[dict[str, Any]],
-) -> None:
-    """Ignore only the getter's replacement download so Sonarr will not auto-import it."""
-    download_id = job.get("replacement_download_id") or ""
-    own_rows = [
-        row for row in rows
-        if isinstance(row, dict) and row.get("downloadId") == download_id and download_id
-    ]
-    if not own_rows:
-        return
-    output_path = next((row.get("outputPath") for row in own_rows if row.get("outputPath")), "")
-    if output_path:
+def _remember_replacement_path(job: dict[str, Any], rows: list[dict[str, Any]]) -> None:
+    output_path = next((row.get("outputPath") for row in rows if isinstance(row, dict) and row.get("outputPath")), "")
+    if output_path and job.get("replacement_output_path") != output_path:
         job["replacement_output_path"] = output_path
-    if job.get("replacement_ignored"):
         _save_pack_job(job)
-        return
-    ignored = False
-    for row in own_rows:
-        queue_id = row.get("id")
-        if queue_id is None:
-            continue
-        try:
-            await sonarr.ignore_queue_item(int(queue_id))
-            ignored = True
-            break
-        except Exception as exc:
-            logger.warning(f"Could not ignore replacement download {download_id}: {exc}")
-    if ignored:
-        job["replacement_ignored"] = True
-        logger.info(
-            "Ignored replacement pack download %s so Sonarr will not import it before the pack is checked",
-            download_id,
-        )
-    _save_pack_job(job)
 
 
-async def _remove_replacement_download(sonarr: SonarrClient, job: dict[str, Any]) -> list[int]:
-    """Remove only the getter's replacement download, with blocklist and no redownload search."""
+def _queue_protocol(rows: list[dict[str, Any]]) -> str:
+    for row in rows:
+        protocol = row.get("protocol")
+        if isinstance(protocol, dict):
+            protocol = protocol.get("name") or protocol.get("id")
+        if protocol:
+            return str(protocol).replace(" ", "").lower()
+    return ""
+
+
+async def _remove_replacement_download(sonarr: SonarrClient, job: dict[str, Any]) -> dict[str, Any]:
+    """Drop only the getter's replacement from the queue, without a redownload search.
+
+    Torrents stay in the download client so seeding is not stopped. Usenet items
+    can be removed from the client. Either way the download id and path are kept
+    on the job for /status.
+    """
+    rows = await _replacement_queue_rows(sonarr, job)
+    _remember_replacement_path(job, rows)
+    protocol = _queue_protocol(rows)
+    remove_from_client = protocol not in {"", "torrent"}
     removed = []
-    for row in await _replacement_queue_rows(sonarr, job):
+    seen = set()
+    for row in rows:
         queue_id = row.get("id")
-        if queue_id is None:
+        download_id = row.get("downloadId")
+        if queue_id is None or download_id in seen:
             continue
+        seen.add(download_id)
         await sonarr.remove_queue_item(
             int(queue_id),
             blocklist=True,
             skip_redownload=True,
-            remove_from_client=True,
+            remove_from_client=remove_from_client,
         )
         removed.append(int(queue_id))
-    return removed
-
-
-async def _ignored_replacement_state(
-    sonarr: SonarrClient,
-    job: dict[str, Any],
-    history: list[dict[str, Any]],
-) -> str:
-    download_id = job.get("replacement_download_id") or ""
-    if download_id and any(
-        isinstance(row, dict)
-        and row.get("downloadId") == download_id
-        and _history_event(row) == "downloadfolderimported"
-        for row in history or []
-    ):
-        return "imported"
-    listing = await _wanted_manual_files(sonarr, job)
-    if listing["files"] or listing["already_imported"]:
-        return "downloaded"
-    return "downloading"
+    leftover = {
+        "download_id": job.get("replacement_download_id") or "",
+        "path": job.get("replacement_output_path") or "",
+        "removed_queue_ids": removed,
+        "removed_from_client": bool(removed) and remove_from_client,
+        "left_in_client": bool(job.get("replacement_download_id")) and not (removed and remove_from_client),
+    }
+    job["leftover_replacement"] = leftover
+    return leftover
 
 
 async def _replacement_imported_episodes(
@@ -1094,11 +1107,15 @@ async def _keep_incomplete_pack(
     missing_episode_ids: list[int],
 ) -> dict[str, Any]:
     alternative = (job.get("alternative") or {}).get("title") or ""
-    removed = []
+    removed = {}
     try:
         removed = await _remove_replacement_download(sonarr, job)
     except Exception as exc:
         logger.warning(f"Could not remove incomplete replacement download: {exc}")
+        removed = {
+            "download_id": job.get("replacement_download_id") or "",
+            "path": job.get("replacement_output_path") or "",
+        }
     retry_id = season_retry_id(job["series_id"], job["season_number"])
     await state_manager.increment_retry(
         PACK_MEDIA,
@@ -1106,6 +1123,7 @@ async def _keep_incomplete_pack(
         alternative,
         job.get("replacement_download_id") or "",
     )
+    leftover = removed if isinstance(removed, dict) else {}
     await log_decision({
         "action": "keep",
         "reason": "keep_incomplete_pack",
@@ -1115,8 +1133,11 @@ async def _keep_incomplete_pack(
         "title": job.get("series_title"),
         "alternative": alternative,
         "missing_episode_ids": missing_episode_ids,
-        "removed_queue_ids": removed,
-        "replacement_ignored": bool(job.get("replacement_ignored")),
+        "leftover_download_id": leftover.get("download_id") or job.get("replacement_download_id") or "",
+        "leftover_path": leftover.get("path") or job.get("replacement_output_path") or "",
+        "removed_queue_ids": leftover.get("removed_queue_ids") or [],
+        "removed_from_client": leftover.get("removed_from_client"),
+        "left_in_client": leftover.get("left_in_client"),
     })
     logger.info(
         "Keeping season pack %s S%s: replacement listing is missing episodes %s",
@@ -1174,12 +1195,10 @@ async def _advance_pack_replacement(job: dict[str, Any], force: bool = False) ->
             download_id = rows[0].get("downloadId") or ""
             job["replacement_download_id"] = download_id
             _save_pack_job(job)
-        if rows and download_id and download_id == (job.get("replacement_download_id") or ""):
-            await _hold_replacement_download(sonarr, job, rows)
-            queue = await sonarr.get_queue()
-            rows = _queue_rows_for_download(
-                queue, download_id, title, int(job["series_id"]), int(job["season_number"])
-            )
+        if rows:
+            _remember_replacement_path(job, rows)
+        if job.get("episodes"):
+            await _refresh_replace_episode_ids(sonarr, job)
         history = []
         if download_id:
             try:
@@ -1187,8 +1206,6 @@ async def _advance_pack_replacement(job: dict[str, Any], force: bool = False) ->
             except Exception as exc:
                 logger.warning(f"Could not read replacement history: {exc}")
         state = _download_state(rows, history, download_id)
-        if state == "missing" and job.get("replacement_ignored"):
-            state = await _ignored_replacement_state(sonarr, job, history)
 
         if state == "failed" and step in {"grabbed", "downloading", "before_grab"}:
             await log_decision({
@@ -1227,6 +1244,7 @@ async def _advance_pack_replacement(job: dict[str, Any], force: bool = False) ->
             next_check = _parse_time(job.get("listing_next_check_at"))
             if next_check and _now() < next_check and not job.get("listing_ready"):
                 return {"action": "waiting", "reason": "pack_listing_empty"}
+            await _refresh_replace_episode_ids(sonarr, job)
             listing = await _wanted_manual_files(sonarr, job)
             imported = await _replacement_imported_episodes(sonarr, job)
             expected = set(job.get("replace_episode_ids") or [])
@@ -1235,10 +1253,17 @@ async def _advance_pack_replacement(job: dict[str, Any], force: bool = False) ->
                 job["import_requested_at"] = _now().isoformat()
                 _save_pack_job(job)
                 return await _finish_replacement_pack(job)
+            if imported and expected and not expected.issubset(imported) and not listing["files"]:
+                return await _mark_pack_unresolved(
+                    job,
+                    "replacement pack imported only part of the original pack",
+                    missing_episode_ids=sorted(expected - imported),
+                )
             if not listing["files"]:
                 return await _wait_for_pack_listing(job)
-            missing = sorted(expected - set(listing["episode_ids"]))
-            multi_gap = await _multi_episode_gap(sonarr, job, set(listing["episode_ids"]))
+            missing = sorted(expected - set(listing["episode_ids"]) - set(imported or []))
+            covered = set(listing["episode_ids"]) | set(imported or [])
+            multi_gap = await _multi_episode_gap(sonarr, job, covered)
             if missing or multi_gap:
                 if imported:
                     return await _mark_pack_unresolved(
@@ -1253,7 +1278,11 @@ async def _advance_pack_replacement(job: dict[str, Any], force: bool = False) ->
             job["import_requested_at"] = _now().isoformat()
             job["import_submissions"] = 0
             _save_pack_job(job)
-            await _submit_manual_import(sonarr, job, listing["files"])
+            remaining = [
+                item for item in listing["files"]
+                if any(episode_id not in set(imported or []) for episode_id in (item.get("episodeIds") or []))
+            ]
+            await _submit_manual_import(sonarr, job, remaining or listing["files"])
             return {"action": "waiting", "reason": "pack_import_requested"}
 
         if step == "importing":
@@ -1446,7 +1475,11 @@ async def _wait_for_pack_listing(job: dict[str, Any]) -> dict[str, Any]:
         _save_pack_job(job)
     started = _parse_time(job.get("listing_wait_started_at"))
     if started and (_now() - started).total_seconds() >= config.pack_listing_wait_seconds:
-        return await _mark_pack_unresolved(job, "downloaded pack listing stayed empty")
+        return await _mark_pack_unresolved(
+            job,
+            "downloaded pack listing stayed empty",
+            missing_episode_ids=list(job.get("replace_episode_ids") or []),
+        )
     next_check = _parse_time(job.get("listing_next_check_at"))
     if next_check and _now() < next_check:
         return {"action": "waiting", "reason": "pack_listing_empty"}
@@ -1462,8 +1495,24 @@ async def _wait_for_pack_listing(job: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _advance_pack_import(sonarr: SonarrClient, job: dict[str, Any]) -> dict[str, Any]:
+    await _refresh_replace_episode_ids(sonarr, job)
     imported = await _replacement_imported_episodes(sonarr, job)
     expected = set(job.get("replace_episode_ids") or [])
+    late_ids = set(job.get("late_pack_episode_ids") or [])
+    if late_ids and imported is not None and not late_ids.issubset(imported):
+        listing = await _wanted_manual_files(sonarr, job)
+        if listing["files"] and late_ids.issubset(set(listing["episode_ids"]) | imported):
+            files = _files_for_episodes(listing["files"], late_ids - imported)
+            if files and not await _import_command_running(sonarr, job):
+                await _submit_manual_import(sonarr, job, files)
+            job["late_pack_episode_ids"] = sorted(late_ids - imported)
+            _save_pack_job(job)
+        elif not listing["files"]:
+            return await _mark_pack_unresolved(
+                job,
+                "late original-pack episode arrived after import started",
+                missing_episode_ids=sorted(late_ids - imported),
+            )
     if imported is None:
         return {"action": "waiting", "reason": "pack_import_history_unavailable"}
     if expected and expected.issubset(imported):
@@ -1563,6 +1612,11 @@ async def _mark_pack_unresolved(
             await sonarr.close()
         job["unresolved_no_file"] = sorted(no_file)
         job["unresolved_old_pack"] = sorted(still_old)
+        job["leftover_replacement"] = {
+            "download_id": job.get("replacement_download_id") or "",
+            "path": job.get("replacement_output_path") or "",
+            "left_in_client": True,
+        }
         _save_pack_job(job)
         await log_decision({
             "action": "unresolved",
@@ -1573,6 +1627,8 @@ async def _mark_pack_unresolved(
             "title": job.get("series_title"),
             "old_pack_episode_ids": sorted(still_old),
             "no_file_episode_ids": sorted(no_file),
+            "leftover_download_id": job.get("replacement_download_id") or "",
+            "leftover_path": job.get("replacement_output_path") or "",
         })
         if no_file:
             job["fallback_reason"] = "pack_import_unresolved"

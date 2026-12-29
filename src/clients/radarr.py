@@ -154,22 +154,29 @@ class RadarrClient:
             batch = data.get("records", []) if isinstance(data, dict) else []
             records.extend(batch)
             total = data.get("totalRecords", len(records)) if isinstance(data, dict) else len(records)
-            if not batch or len(records) >= total:
+            if not batch or len(records) >= total or len(batch) < 200:
                 break
             page += 1
         return records
 
     async def get_queue(self) -> list[dict[str, Any]]:
         session = await self._get_session()
-        async with session.get(
-            f"{self.url}/api/v3/queue",
-            params={"page": 1, "pageSize": 200},
-            headers=self.headers,
-        ) as resp:
-            resp.raise_for_status()
-            data = await resp.json()
+        records: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            async with session.get(
+                f"{self.url}/api/v3/queue",
+                params={"page": page, "pageSize": 200},
+                headers=self.headers,
+            ) as resp:
+                resp.raise_for_status()
+                data = await resp.json()
             if isinstance(data, list):
                 return data
-            if isinstance(data, dict):
-                return data.get("records", [])
-            return []
+            batch = data.get("records", []) if isinstance(data, dict) else []
+            records.extend(batch)
+            total = data.get("totalRecords", len(records)) if isinstance(data, dict) else len(records)
+            if not batch or len(records) >= total or len(batch) < 200:
+                break
+            page += 1
+        return records

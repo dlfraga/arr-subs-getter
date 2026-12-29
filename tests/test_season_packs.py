@@ -119,6 +119,8 @@ class FakeSonarr:
         rows = [row for row in self.history if row.get("episodeId") == episode_id]
         if event_type:
             rows = [row for row in rows if str(row.get("eventType") or "").lower() == str(event_type).lower()]
+        rows = list(reversed(rows))
+        rows.sort(key=lambda row: str(row.get("date") or ""), reverse=True)
         return rows
 
     async def get_queue(self):
@@ -1573,7 +1575,8 @@ async def test_incomplete_listing_removes_only_the_replacement_download(temp_con
         sonarr.queue = [
             {
                 "id": 4, "downloadId": "new-dl", "title": ALT_TITLE, "seriesId": 100, "seasonNumber": 1,
-                "status": "completed", "trackedDownloadState": "importPending",
+                "status": "completed", "trackedDownloadState": "importPending", "protocol": "usenet",
+                "outputPath": "/downloads/pack",
             },
             {
                 "id": 8, "downloadId": "other-dl", "title": "Other.Download", "seriesId": 100, "seasonNumber": 1,
@@ -1760,7 +1763,7 @@ async def test_listing_backoff_skips_the_fetch(temp_config_dir):
 
 
 @pytest.mark.asyncio
-async def test_replacement_download_is_ignored_before_import(temp_config_dir):
+async def test_replacement_download_stays_tracked_while_downloading(temp_config_dir):
     sonarr = FakeSonarr()
     episodes = [(201, 1, 301), (202, 2, 302)]
     bazarr = _bazarr(_camo_rows(episodes))
@@ -1784,14 +1787,164 @@ async def test_replacement_download_is_ignored_before_import(temp_config_dir):
                 "status": "downloading", "trackedDownloadState": "downloading",
             },
         ]
-        job = load_pending_jobs(temp_config_dir)["season_pack:100:1:pack-dl"]
-        job["replacement_ignored"] = False
-        save_pending_job(job, temp_config_dir)
-        sonarr.ignored = []
         await advance_season_packs()
-    assert sonarr.ignored == [3]
+    assert sonarr.ignored == []
     assert any(row.get("downloadId") == "other-dl" for row in sonarr.queue)
-    assert not any(row.get("downloadId") == "new-dl" for row in sonarr.queue)
+    assert any(row.get("downloadId") == "new-dl" for row in sonarr.queue)
     job = load_pending_jobs(temp_config_dir)["season_pack:100:1:pack-dl"]
-    assert job["replacement_ignored"] is True
+    assert job["step"] == "downloading"
     assert job["replacement_output_path"] == "/downloads/pack"
+    assert not any(command["name"] == "ManualImport" for command in sonarr.commands)
+
+
+@pytest.mark.asyncio
+async def test_newest_import_history_excludes_a_replaced_episode(temp_config_dir):
+    sonarr = FakeSonarr()
+    episodes = [(201, 1, 301), (202, 2, 302), (203, 3, 303)]
+    bazarr = _bazarr(_camo_rows(episodes))
+    with patch.dict(os.environ, _env(temp_config_dir)), \
+         patch("src.processor.SonarrClient", return_value=sonarr), \
+         patch("src.season_pack.SonarrClient", return_value=sonarr), \
+         patch("src.processor.BazarrClient", return_value=bazarr), \
+         patch("src.season_pack.BazarrClient", return_value=bazarr), \
+         patch("asyncio.sleep", new_callable=AsyncMock), \
+         patch("src.processor._inspect_media", new_callable=AsyncMock, return_value=(False, False, [])):
+        await _import_pack(sonarr, episodes)
+        sonarr.history.append({
+            "episodeId": 203,
+            "downloadId": "other-dl",
+            "eventType": "downloadFolderImported",
+            "date": "2026-12-02T00:00:00Z",
+        })
+        for row in sonarr.history:
+            if row.get("episodeId") == 203 and row.get("downloadId") == "pack-dl" and row.get("eventType") == "downloadFolderImported":
+                row["date"] = "2026-12-01T00:00:00Z"
+        sonarr.episodes[203]["episodeFileId"] = 903
+        sonarr.season_releases = [_camo_release()]
+        await advance_season_packs()
+        job = load_pending_jobs(temp_config_dir)["season_pack:100:1:pack-dl"]
+        assert 203 not in job["replace_episode_ids"]
+        assert 201 in job["replace_episode_ids"]
+
+
+@pytest.mark.asyncio
+async def test_late_original_pack_file_is_added_to_the_swap(temp_config_dir):
+    sonarr = FakeSonarr()
+    sonarr.add_episode(201, 301, 1)
+    sonarr.add_episode(202, 302, 2)
+    sonarr.history.append({
+        "episodeId": 202, "downloadId": "pack-dl", "eventType": "downloadFolderImported",
+        "date": "2026-12-01T00:00:00Z",
+    })
+    _active_job(temp_config_dir, "downloaded", replace_episode_ids=[201])
+    bazarr = _bazarr({})
+    with patch.dict(os.environ, _env(temp_config_dir)), \
+         patch("src.processor.SonarrClient", return_value=sonarr), \
+         patch("src.season_pack.SonarrClient", return_value=sonarr), \
+         patch("src.processor.BazarrClient", return_value=bazarr), \
+         patch("src.season_pack.BazarrClient", return_value=bazarr):
+        await process_sonarr_event(_event(202, 2, 302))
+        job = load_pending_jobs(temp_config_dir)["season_pack:100:1:pack-dl"]
+    assert 202 in job["replace_episode_ids"]
+    assert job["step"] == "downloaded"
+
+
+@pytest.mark.asyncio
+async def test_saved_lacking_only_job_is_recomputed_for_the_whole_pack(temp_config_dir):
+    sonarr = FakeSonarr()
+    episodes = [(201, 1, 301), (202, 2, 302)]
+    for episode_id, number, file_id in episodes:
+        sonarr.add_episode(episode_id, file_id, number)
+        sonarr.history.append({
+            "episodeId": episode_id,
+            "downloadId": "pack-dl",
+            "eventType": "downloadFolderImported",
+            "date": "2026-12-01T00:00:00Z",
+        })
+    _active_job(
+        temp_config_dir,
+        "downloaded",
+        replace_episode_ids=[201],
+        episodes={
+            "201": {"episode_id": 201, "season_number": 1, "episode_number": 1, "episode_file_id": 301, "path": "/tv/ep1.mkv", "media_info": {}},
+            "202": {"episode_id": 202, "season_number": 1, "episode_number": 2, "episode_file_id": 302, "path": "/tv/ep2.mkv", "media_info": {}},
+        },
+    )
+    sonarr.queue = [{
+        "downloadId": "new-dl", "title": ALT_TITLE, "seriesId": 100, "seasonNumber": 1,
+        "status": "completed", "trackedDownloadState": "importPending",
+    }]
+    sonarr.manual = _manual_rows(episodes)
+    with patch.dict(os.environ, _env(temp_config_dir)), \
+         patch("src.processor.SonarrClient", return_value=sonarr), \
+         patch("src.season_pack.SonarrClient", return_value=sonarr), \
+         patch("src.processor.BazarrClient", return_value=_bazarr({})), \
+         patch("src.season_pack.BazarrClient", return_value=_bazarr({})):
+        await advance_season_packs()
+    manual = [command for command in sonarr.commands if command["name"] == "ManualImport"]
+    imported = sorted(episode_id for item in manual[0]["files"] for episode_id in item["episodeIds"])
+    assert imported == [201, 202]
+
+
+@pytest.mark.asyncio
+async def test_empty_listing_after_partial_auto_import_lists_episodes(temp_config_dir):
+    sonarr = FakeSonarr()
+    sonarr.add_episode(201, 1301, 1)
+    sonarr.add_episode(202, 302, 2)
+    sonarr.history.append({
+        "episodeId": 201, "downloadId": "new-dl", "eventType": "downloadFolderImported",
+    })
+    _active_job(
+        temp_config_dir,
+        "downloaded",
+        replace_episode_ids=[201, 202],
+        episodes={
+            "201": {"episode_id": 201, "season_number": 1, "episode_number": 1, "episode_file_id": 301, "path": "/tv/ep1.mkv", "media_info": {}},
+            "202": {"episode_id": 202, "season_number": 1, "episode_number": 2, "episode_file_id": 302, "path": "/tv/ep2.mkv", "media_info": {}},
+        },
+        replacement_output_path="/downloads/pack",
+    )
+    sonarr.queue = [{
+        "downloadId": "new-dl", "title": ALT_TITLE, "seriesId": 100, "seasonNumber": 1,
+        "status": "completed", "trackedDownloadState": "importBlocked",
+    }]
+    sonarr.manual = []
+    with patch.dict(os.environ, _env(temp_config_dir)), \
+         patch("src.processor.SonarrClient", return_value=sonarr), \
+         patch("src.season_pack.SonarrClient", return_value=sonarr), \
+         patch("src.processor.BazarrClient", return_value=_bazarr({})), \
+         patch("src.season_pack.BazarrClient", return_value=_bazarr({})):
+        await advance_season_packs()
+    job = load_pending_jobs(temp_config_dir)["season_pack:100:1:pack-dl"]
+    assert job["step"] == "unresolved"
+    assert 202 in (job.get("unresolved_old_pack") or []) or 202 in (job.get("unresolved_no_file") or [])
+    assert job["leftover_replacement"]["download_id"] == "new-dl"
+    assert job["leftover_replacement"]["path"] == "/downloads/pack"
+
+
+@pytest.mark.asyncio
+async def test_torrent_replacement_is_left_seeding(temp_config_dir):
+    sonarr = FakeSonarr()
+    episodes = [(201, 1, 301), (202, 2, 302)]
+    bazarr = _bazarr(_camo_rows(episodes))
+    with patch.dict(os.environ, _env(temp_config_dir)), \
+         patch("src.processor.SonarrClient", return_value=sonarr), \
+         patch("src.season_pack.SonarrClient", return_value=sonarr), \
+         patch("src.processor.BazarrClient", return_value=bazarr), \
+         patch("src.season_pack.BazarrClient", return_value=bazarr), \
+         patch("asyncio.sleep", new_callable=AsyncMock), \
+         patch("src.processor._inspect_media", new_callable=AsyncMock, return_value=(False, False, [])):
+        await _import_pack(sonarr, episodes)
+        sonarr.season_releases = [_camo_release()]
+        await advance_season_packs()
+        sonarr.queue = [{
+            "id": 4, "downloadId": "new-dl", "title": ALT_TITLE, "seriesId": 100, "seasonNumber": 1,
+            "status": "completed", "trackedDownloadState": "importPending", "protocol": "torrent",
+            "outputPath": "/downloads/pack",
+        }]
+        sonarr.manual = _manual_rows([(201, 1, 301)])
+        await advance_season_packs()
+    assert sonarr.removed == [{
+        "id": 4, "blocklist": True, "skip_redownload": True, "remove_from_client": False,
+    }]
+    assert sonarr.episodes[202]["episodeFileId"] == 302
