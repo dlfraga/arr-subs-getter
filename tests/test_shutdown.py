@@ -221,9 +221,10 @@ def test_sigterm_exits_cleanly_while_idle(temp_config_dir):
         "BAZARR_API_KEY": "x",
         "PYTHONUNBUFFERED": "1",
     })
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     proc = subprocess.Popen(
         [sys.executable, "-m", "src"],
-        cwd="/workspace",
+        cwd=repo_root,
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
