@@ -48,6 +48,7 @@ class TestStatusEndpoint:
                 assert "retry_states" in data
                 assert "whisper_fallback_items" in data
                 assert "recent_decisions" in data
+                assert "pending_replacement" in data
 
 
 class TestWebhookEndpoints:

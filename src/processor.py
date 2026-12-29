@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import re
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from .config import config
@@ -98,11 +99,18 @@ class EventQueue:
             while self._processing:
                 get_task = asyncio.create_task(self._queue.get())
                 stop_task = asyncio.create_task(self._stop_event.wait())
+                timeout_task = asyncio.create_task(asyncio.sleep(1))
                 done, pending = await asyncio.wait(
-                    {get_task, stop_task},
+                    {get_task, stop_task, timeout_task},
                     return_when=asyncio.FIRST_COMPLETED
                 )
                 await self._cancel_waiters(pending)
+                if timeout_task in done and get_task not in done and stop_task not in done:
+                    try:
+                        await retry_pending_replacement()
+                    except Exception as exc:
+                        logger.exception(f"Pending replacement retry failed: {exc}")
+                    continue
                 if stop_task in done or not self._processing:
                     if get_task in done and not get_task.cancelled():
                         # Leave the event on disk; it was not processed.
@@ -481,7 +489,8 @@ async def process_radarr_event(event: dict[str, Any]) -> None:
                 radarr, movie_id, release_title, download_id, release, coverage, providers, bazarr_error
             ),
             reject_fn=lambda alternative: _reject_radarr_release(
-                radarr, movie_id, movie_file_id, download_id, release_title, alternative
+                radarr, movie_id, movie_file_id, download_id, release_title, alternative,
+                coverage, providers,
             ),
             extra={"movie_id": movie_id},
         )
@@ -638,6 +647,8 @@ async def process_sonarr_event(event: dict[str, Any]) -> None:
                 release_title,
                 episode_ids,
                 alternative,
+                coverage,
+                providers,
             ),
             extra={"episode_id": first.get("id"), "episode_file_id": episode_file_id},
         )
@@ -922,8 +933,20 @@ def _name_tokens(value: Any) -> list[str]:
     return re.findall(r"[a-z0-9]+", str(value or "").lower())
 
 
-def _release_group(title: str) -> str:
+_MEDIA_EXTENSIONS = (".mkv", ".mp4", ".avi", ".m4v", ".ts", ".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt")
+
+
+def _strip_media_extension(title: str) -> str:
     text = str(title or "").strip()
+    lowered = text.lower()
+    for extension in _MEDIA_EXTENSIONS:
+        if lowered.endswith(extension):
+            return text[: -len(extension)]
+    return text
+
+
+def _release_group(title: str) -> str:
+    text = _strip_media_extension(title)
     if "-" not in text:
         return ""
     return re.sub(r"[^a-z0-9]", "", text.rsplit("-", 1)[-1].lower())
@@ -957,28 +980,65 @@ def subtitle_release_matches_alternative(subtitle_release: str, alternative_titl
     group = _release_group(alternative_title)
     if not group:
         return False
-    subtitle_compact = "".join(_name_tokens(subtitle_release))
-    if group not in set(_name_tokens(subtitle_release)) and group not in subtitle_compact:
+    subtitle_name = _strip_media_extension(subtitle_release)
+    subtitle_tokens = set(_name_tokens(subtitle_name))
+    # Whole-token match only. A substring check would treat group DH as present in ADHD.
+    if group not in subtitle_tokens and group != _release_group(subtitle_name):
         return False
-    alternative_sources = _source_families(alternative_title)
-    subtitle_sources = _source_families(subtitle_release)
+    alternative_sources = _source_families(_strip_media_extension(alternative_title))
+    subtitle_sources = _source_families(subtitle_name)
     if not alternative_sources or not subtitle_sources:
         return False
     return bool(alternative_sources.intersection(subtitle_sources))
 
 
+_EN_LANGUAGE_TOKENS = {"en", "eng", "english"}
+_PT_LANGUAGE_TOKENS = {"pt", "por", "pob", "ptbr", "portuguese", "brazilian", "brazil"}
+_SUBTITLE_MARKERS = {"sub", "subs", "subtitle", "subtitles", "legendado", "legendados", "leg"}
+_AUDIO_MARKERS = {"multi", "dubbed", "dub", "dublado", "dualaudio"}
+
+
+def _language_marked_as_subtitle(tokens: list[str], language_tokens: set[str]) -> bool:
+    for index, token in enumerate(tokens):
+        if token not in language_tokens and not any(token.startswith(lang) and token[len(lang):] in _SUBTITLE_MARKERS for lang in language_tokens):
+            continue
+        if any(token.startswith(lang) and token[len(lang):] in _SUBTITLE_MARKERS for lang in language_tokens):
+            return True
+        neighbors = tokens[max(0, index - 1):index] + tokens[index + 1:index + 2]
+        if any(neighbor in _SUBTITLE_MARKERS for neighbor in neighbors):
+            return True
+    return False
+
+
+def _title_has_audio_language_context(tokens: list[str]) -> bool:
+    token_set = set(tokens)
+    if token_set.intersection(_AUDIO_MARKERS):
+        return True
+    if "dual" in token_set and "audio" in token_set:
+        return True
+    return False
+
+
 def _title_subtitle_languages(title: str) -> set[str]:
-    tokens = set(_name_tokens(title))
-    compact = "".join(_name_tokens(title))
+    """Return languages named as subtitles in the release title.
+
+    Bare MULTi, multisub, and multi-subs do not name a subtitle language.
+    A language word is ignored when the title marks it as audio, unless that
+    language is explicitly tied to a subtitle marker such as ENG.SUBS.
+    """
+    tokens = _name_tokens(_strip_media_extension(title))
     required = set(_required_languages())
-    if tokens.intersection({"multi", "multisub", "multisubs"}) or "multisub" in compact:
-        return set(required)
+    audio_context = _title_has_audio_language_context(tokens)
     covered: set[str] = set()
-    if "en" in required and tokens.intersection({"en", "eng", "english"}):
+    if "en" in required and (
+        _language_marked_as_subtitle(tokens, _EN_LANGUAGE_TOKENS)
+        or (not audio_context and set(tokens).intersection(_EN_LANGUAGE_TOKENS))
+    ):
         covered.add("en")
+    pt_compact = "ptbr" in "".join(tokens)
     if "pt-BR" in required and (
-        tokens.intersection({"pt", "por", "pob", "ptbr", "portuguese", "brazilian", "brazil"})
-        or "ptbr" in compact
+        _language_marked_as_subtitle(tokens, _PT_LANGUAGE_TOKENS)
+        or (not audio_context and (set(tokens).intersection(_PT_LANGUAGE_TOKENS) or pt_compact))
     ):
         covered.add("pt-BR")
     return covered
@@ -996,6 +1056,8 @@ def alternative_subtitle_evidence(
         if not subtitle_release_matches_alternative(release_name, alternative_title):
             continue
         language = _classified_provider_language(match)
+        # Do not apply MIN_SCORE here. Bazarr scores are computed against the
+        # current file, so a subtitle made for the alternative can score low.
         if language in _required_languages() and language not in evidence:
             evidence[language] = "bazarr_release_match"
     return evidence
@@ -1252,21 +1314,242 @@ def _pending_job(
         "download_id": download_id,
         "release_title": release_title,
         "alternative": alternative,
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "attempts": 0,
+        "unresolved": False,
     }
     if episode_ids is not None:
         job["episode_ids"] = episode_ids
     return job
 
 
-def _history_has_title(history: list[dict[str, Any]], title: str) -> bool:
+HISTORY_CLOCK_SKEW = timedelta(seconds=120)
+RETRY_DELAYS_SECONDS = (15, 30, 60, 120, 300)
+
+
+def _parse_utc(value: Any) -> Optional[datetime]:
+    if not value:
+        return None
+    text = str(value).strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _history_has_title(
+    history: list[dict[str, Any]],
+    title: str,
+    started_at: Any = None,
+) -> bool:
+    """Count a grab only when it is dated at or after this pending job.
+
+    A job saved without a timestamp cannot use history: an older grab of the
+    same title must not clear the job. Queue membership is checked separately.
+    """
     wanted = (title or "").strip().lower()
-    if not wanted:
+    started = _parse_utc(started_at)
+    if not wanted or started is None:
         return False
+    earliest = started - HISTORY_CLOCK_SKEW
     for event in history or []:
         source = str(event.get("sourceTitle") or event.get("title") or "").strip().lower()
-        if source == wanted:
+        if source != wanted:
+            continue
+        grabbed_at = _parse_utc(event.get("date") or event.get("grabbed") or event.get("timestamp"))
+        if grabbed_at is not None and grabbed_at >= earliest:
             return True
     return False
+
+
+def _schedule_replacement_retry(job: dict[str, Any], error: str) -> dict[str, Any]:
+    attempts = int(job.get("attempts") or 0) + 1
+    job["attempts"] = attempts
+    job["last_error"] = error
+    job["step"] = "retry_grab"
+    if attempts > len(RETRY_DELAYS_SECONDS):
+        job["unresolved"] = True
+        job["next_retry_at"] = None
+        logger.error(
+            "Replacement unresolved for %s %s after %s attempts: %s",
+            job.get("media_type"),
+            job.get("item_id"),
+            attempts,
+            error,
+        )
+    else:
+        delay = RETRY_DELAYS_SECONDS[attempts - 1]
+        job["unresolved"] = False
+        job["next_retry_at"] = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
+        logger.warning(
+            "Replacement for %s %s is not queued; retrying in %ss",
+            job.get("media_type"),
+            job.get("item_id"),
+            delay,
+        )
+    save_pending_job(job)
+    return job
+
+
+def _retry_due(job: dict[str, Any]) -> bool:
+    if job.get("unresolved"):
+        return False
+    due = _parse_utc(job.get("next_retry_at"))
+    if due is None:
+        return True
+    return datetime.now(timezone.utc) >= due
+
+
+def _qualified_release_choices(
+    releases: list[dict[str, Any]],
+    release_title: str,
+    download_id: str,
+    coverage: dict[str, Any],
+    providers: list,
+    rejected_titles: list[str],
+    blocklist: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    usable = list_usable_alternatives(
+        releases, release_title, download_id, {}, blocklist, rejected_titles
+    )
+    qualified = []
+    for candidate in usable:
+        evaluation = evaluate_alternative(candidate, coverage, providers)
+        if evaluation["qualifies"]:
+            qualified.append(candidate)
+    qualified.sort(
+        key=lambda candidate: (
+            len(evaluate_alternative(candidate, coverage, providers)["languages"]),
+        ) + _release_rank(candidate),
+        reverse=True,
+    )
+    return qualified
+
+
+async def _grab_evidence_qualified_radarr(
+    radarr: RadarrClient,
+    movie_id: int,
+    alternative: dict[str, Any],
+    coverage: dict[str, Any],
+    providers: list,
+    release_title: str,
+    download_id: str,
+) -> tuple[bool, str, Optional[dict[str, Any]]]:
+    """Retry the chosen grab, then other releases that already passed the evidence rules."""
+    errors = []
+    ordered = [alternative]
+    try:
+        await radarr.grab_release(alternative["guid"], int(alternative["indexerId"]))
+        logger.info(f"Grabbed alternative release '{alternative.get('title')}' for movie {movie_id}")
+        return True, "", alternative
+    except Exception as exc:
+        errors.append(str(exc))
+        logger.warning(f"Direct grab failed for movie {movie_id}: {exc}")
+
+    try:
+        await radarr.grab_release(alternative["guid"], int(alternative["indexerId"]))
+        logger.info(f"Retried grab of '{alternative.get('title')}' for movie {movie_id}")
+        return True, "", alternative
+    except Exception as exc:
+        errors.append(str(exc))
+        logger.warning(f"Retry grab failed for movie {movie_id}: {exc}")
+
+    try:
+        releases = await radarr.get_releases(movie_id)
+        blocklist = await radarr.get_blocklist()
+        rejected_titles = await state_manager.get_rejected_titles("movie", movie_id)
+        ordered.extend(_qualified_release_choices(
+            releases, release_title, download_id, coverage, providers, rejected_titles, blocklist
+        ))
+    except Exception as exc:
+        errors.append(str(exc))
+        logger.warning(f"Could not list evidence-qualified Radarr alternatives for movie {movie_id}: {exc}")
+
+    seen = {(alternative.get("guid"), alternative.get("indexerId"))}
+    for candidate in ordered[1:]:
+        key = (candidate.get("guid"), candidate.get("indexerId"))
+        if key in seen or not candidate.get("guid") or candidate.get("indexerId") is None:
+            continue
+        seen.add(key)
+        if not evaluate_alternative(candidate, coverage, providers)["qualifies"]:
+            continue
+        try:
+            await radarr.grab_release(candidate["guid"], int(candidate["indexerId"]))
+            chosen = {
+                "guid": candidate.get("guid"),
+                "indexerId": candidate.get("indexerId"),
+                "title": candidate.get("title") or candidate.get("releaseTitle") or "",
+            }
+            logger.info(f"Grabbed evidence-qualified fallback '{chosen['title']}' for movie {movie_id}")
+            return True, "", chosen
+        except Exception as exc:
+            errors.append(str(exc))
+            logger.warning(f"Fallback grab failed for movie {movie_id}: {exc}")
+    return False, "; ".join(errors), None
+
+
+async def _grab_evidence_qualified_sonarr(
+    sonarr: SonarrClient,
+    episode_id: int,
+    alternative: dict[str, Any],
+    coverage: dict[str, Any],
+    providers: list,
+    release_title: str,
+    download_id: str,
+) -> tuple[bool, str, Optional[dict[str, Any]]]:
+    errors = []
+    try:
+        await sonarr.grab_release(alternative["guid"], int(alternative["indexerId"]))
+        logger.info(f"Grabbed alternative release '{alternative.get('title')}' for episode {episode_id}")
+        return True, "", alternative
+    except Exception as exc:
+        errors.append(str(exc))
+        logger.warning(f"Direct grab failed for episode {episode_id}: {exc}")
+
+    try:
+        await sonarr.grab_release(alternative["guid"], int(alternative["indexerId"]))
+        logger.info(f"Retried grab of '{alternative.get('title')}' for episode {episode_id}")
+        return True, "", alternative
+    except Exception as exc:
+        errors.append(str(exc))
+        logger.warning(f"Retry grab failed for episode {episode_id}: {exc}")
+
+    try:
+        releases = await sonarr.get_releases(episode_id)
+        blocklist = await sonarr.get_blocklist()
+        rejected_titles = await state_manager.get_rejected_titles("episode", episode_id)
+        choices = _qualified_release_choices(
+            releases, release_title, download_id, coverage, providers, rejected_titles, blocklist
+        )
+    except Exception as exc:
+        errors.append(str(exc))
+        choices = []
+        logger.warning(f"Could not list evidence-qualified Sonarr alternatives for episode {episode_id}: {exc}")
+
+    seen = {(alternative.get("guid"), alternative.get("indexerId"))}
+    for candidate in choices:
+        key = (candidate.get("guid"), candidate.get("indexerId"))
+        if key in seen or not candidate.get("guid") or candidate.get("indexerId") is None:
+            continue
+        seen.add(key)
+        try:
+            await sonarr.grab_release(candidate["guid"], int(candidate["indexerId"]))
+            chosen = {
+                "guid": candidate.get("guid"),
+                "indexerId": candidate.get("indexerId"),
+                "title": candidate.get("title") or candidate.get("releaseTitle") or "",
+            }
+            logger.info(f"Grabbed evidence-qualified fallback '{chosen['title']}' for episode {episode_id}")
+            return True, "", chosen
+        except Exception as exc:
+            errors.append(str(exc))
+            logger.warning(f"Fallback grab failed for episode {episode_id}: {exc}")
+    return False, "; ".join(errors), None
 
 
 async def _reject_radarr_release(
@@ -1276,6 +1559,8 @@ async def _reject_radarr_release(
     download_id: str,
     release_title: str,
     alternative: dict[str, Any],
+    coverage: Optional[dict[str, Any]] = None,
+    providers: Optional[list] = None,
 ) -> dict[str, Any]:
     job = _pending_job(
         media_type="movie",
@@ -1286,6 +1571,8 @@ async def _reject_radarr_release(
         release_title=release_title,
         alternative=alternative,
     )
+    job["coverage"] = coverage or {}
+    job["providers"] = providers or []
     save_pending_job(job)
     grab_history_id = await radarr.find_grab_history_id(movie_id, download_id, release_title)
     if grab_history_id:
@@ -1307,19 +1594,12 @@ async def _reject_radarr_release(
     job["step"] = "before_grab"
     save_pending_job(job)
 
-    grabbed = False
-    grab_error = ""
-    try:
-        await radarr.grab_release(alternative["guid"], int(alternative["indexerId"]))
-        grabbed = True
-        logger.info(f"Grabbed alternative release '{alternative.get('title')}' for movie {movie_id}")
-    except Exception as exc:
-        grab_error = str(exc)
-        logger.warning(f"Direct grab failed for movie {movie_id}: {exc}")
-        job["step"] = "before_search"
-        save_pending_job(job)
-        await radarr.search_movie(movie_id)
-        logger.info("Fell back to MoviesSearch after grab failure")
+    grabbed, grab_error, chosen = await _grab_evidence_qualified_radarr(
+        radarr, movie_id, alternative, coverage or {}, providers or [], release_title, download_id
+    )
+    if chosen:
+        alternative = chosen
+        job["alternative"] = chosen
 
     queued = False
     try:
@@ -1327,7 +1607,10 @@ async def _reject_radarr_release(
     except Exception as exc:
         logger.warning(f"Could not verify Radarr queue for movie {movie_id}: {exc}")
 
-    clear_pending_job()
+    if grabbed or queued:
+        clear_pending_job()
+    else:
+        _schedule_replacement_retry(job, grab_error or "replacement was not queued")
 
     return {
         "grabbed": grabbed,
@@ -1335,7 +1618,7 @@ async def _reject_radarr_release(
         "monitored": monitored,
         "grab_error": grab_error,
         "alternative": alternative,
-        "fallback_search": not grabbed,
+        "fallback_search": False,
     }
 
 
@@ -1347,6 +1630,8 @@ async def _reject_sonarr_release(
     release_title: str,
     episode_ids: list[int],
     alternative: dict[str, Any],
+    coverage: Optional[dict[str, Any]] = None,
+    providers: Optional[list] = None,
 ) -> dict[str, Any]:
     job = _pending_job(
         media_type="episode",
@@ -1358,6 +1643,8 @@ async def _reject_sonarr_release(
         alternative=alternative,
         episode_ids=episode_ids,
     )
+    job["coverage"] = coverage or {}
+    job["providers"] = providers or []
     save_pending_job(job)
     grab_history_id = await sonarr.find_grab_history_id(episode_id, download_id, release_title)
     if grab_history_id:
@@ -1381,19 +1668,12 @@ async def _reject_sonarr_release(
             monitored = False
             logger.warning(f"Episode {eid} is still unmonitored after re-monitor")
 
-    grabbed = False
-    grab_error = ""
-    try:
-        await sonarr.grab_release(alternative["guid"], int(alternative["indexerId"]))
-        grabbed = True
-        logger.info(f"Grabbed alternative release '{alternative.get('title')}' for episode {episode_id}")
-    except Exception as exc:
-        grab_error = str(exc)
-        logger.warning(f"Direct grab failed for episode {episode_id}: {exc}")
-        job["step"] = "before_search"
-        save_pending_job(job)
-        await sonarr.search_episode(episode_ids)
-        logger.info("Fell back to EpisodeSearch after grab failure")
+    grabbed, grab_error, chosen = await _grab_evidence_qualified_sonarr(
+        sonarr, episode_id, alternative, coverage or {}, providers or [], release_title, download_id
+    )
+    if chosen:
+        alternative = chosen
+        job["alternative"] = chosen
 
     queued = False
     try:
@@ -1401,7 +1681,10 @@ async def _reject_sonarr_release(
     except Exception as exc:
         logger.warning(f"Could not verify Sonarr queue for episode {episode_id}: {exc}")
 
-    clear_pending_job()
+    if grabbed or queued:
+        clear_pending_job()
+    else:
+        _schedule_replacement_retry(job, grab_error or "replacement was not queued")
 
     return {
         "grabbed": grabbed,
@@ -1611,10 +1894,20 @@ async def _recover_missing_radarr_file(radarr: RadarrClient, movie_id: int, titl
         })
         return
     await radarr.set_movie_monitored(movie_id, True)
-    await radarr.search_movie(movie_id)
+    job = {
+        "media_type": "movie",
+        "item_id": movie_id,
+        "step": "unresolved",
+        "unresolved": True,
+        "title": title,
+        "last_error": "file is missing and no evidence-qualified replacement is recorded",
+        "started_at": datetime.now(timezone.utc).isoformat(),
+    }
+    save_pending_job(job)
+    logger.error(f"Movie {movie_id} has no file and no evidence-qualified replacement job")
     await log_decision({
-        "action": "resume",
-        "reason": "missing_file_search",
+        "action": "unresolved",
+        "reason": "missing_file_without_qualified_replacement",
         "media_type": "movie",
         "movie_id": movie_id,
         "title": title,
@@ -1643,14 +1936,34 @@ async def _recover_missing_sonarr_file(sonarr: SonarrClient, episode_id: int, ti
         })
         return
     await sonarr.set_episodes_monitored([episode_id], True)
-    await sonarr.search_episode([episode_id])
+    job = {
+        "media_type": "episode",
+        "item_id": episode_id,
+        "episode_ids": [episode_id],
+        "step": "unresolved",
+        "unresolved": True,
+        "title": title,
+        "last_error": "file is missing and no evidence-qualified replacement is recorded",
+        "started_at": datetime.now(timezone.utc).isoformat(),
+    }
+    save_pending_job(job)
+    logger.error(f"Episode {episode_id} has no file and no evidence-qualified replacement job")
     await log_decision({
-        "action": "resume",
-        "reason": "missing_file_search",
+        "action": "unresolved",
+        "reason": "missing_file_without_qualified_replacement",
         "media_type": "episode",
         "episode_id": episode_id,
         "title": title,
     })
+
+
+async def retry_pending_replacement() -> Optional[dict[str, Any]]:
+    job = load_pending_job()
+    if not job or not _retry_due(job):
+        return None
+    if job.get("step") != "retry_grab":
+        return None
+    return await resume_pending_job()
 
 
 async def resume_pending_job() -> Optional[dict[str, Any]]:
@@ -1658,6 +1971,10 @@ async def resume_pending_job() -> Optional[dict[str, Any]]:
     job = load_pending_job()
     if not job:
         return None
+    if job.get("unresolved") and job.get("step") == "unresolved":
+        return {"action": "unresolved", "reason": job.get("last_error", "")}
+    if job.get("step") == "retry_grab" and not _retry_due(job):
+        return {"action": "waiting", "reason": "retry_backoff"}
     media_type = job.get("media_type")
     if media_type == "movie":
         return await _resume_radarr_job(job)
@@ -1679,7 +1996,9 @@ async def _resume_radarr_job(job: dict[str, Any]) -> dict[str, Any]:
 
         queue = await radarr.get_queue()
         history = await radarr.get_history(movie_id, "grabbed")
-        if _queue_has_item(queue, "movie", movie_id) or _history_has_title(history, alternative.get("title", "")):
+        if _queue_has_item(queue, "movie", movie_id) or _history_has_title(
+            history, alternative.get("title", ""), job.get("started_at")
+        ):
             await radarr.set_movie_monitored(movie_id, True)
             clear_pending_job()
             await log_decision({
@@ -1703,21 +2022,26 @@ async def _resume_radarr_job(job: dict[str, Any]) -> dict[str, Any]:
         if alternative.get("guid") and alternative.get("indexerId") is not None:
             job["step"] = "before_grab"
             save_pending_job(job)
-            try:
-                await radarr.grab_release(alternative["guid"], int(alternative["indexerId"]))
-                grabbed = True
-            except Exception as exc:
-                grab_error = str(exc)
-                logger.warning(f"Resume grab failed for movie {movie_id}: {exc}")
-        if not grabbed:
-            job["step"] = "before_search"
-            save_pending_job(job)
-            await radarr.search_movie(movie_id)
+            grabbed, grab_error, chosen = await _grab_evidence_qualified_radarr(
+                radarr,
+                movie_id,
+                alternative,
+                job.get("coverage") or {},
+                job.get("providers") or [],
+                job.get("release_title") or "",
+                job.get("download_id") or "",
+            )
+            if chosen:
+                alternative = chosen
+                job["alternative"] = chosen
         queued = _queue_has_item(await radarr.get_queue(), "movie", movie_id)
-        clear_pending_job()
+        if grabbed or queued:
+            clear_pending_job()
+        else:
+            _schedule_replacement_retry(job, grab_error or "replacement was not queued")
         await log_decision({
-            "action": "resume",
-            "reason": "grabbed" if grabbed or queued else "searched",
+            "action": "resume" if grabbed or queued else "unresolved",
+            "reason": "grabbed" if grabbed or queued else "replacement_retry_scheduled",
             "media_type": "movie",
             "movie_id": movie_id,
             "alternative": alternative,
@@ -1741,7 +2065,9 @@ async def _resume_sonarr_job(job: dict[str, Any]) -> dict[str, Any]:
 
         queue = await sonarr.get_queue()
         history = await sonarr.get_history(episode_id, "grabbed")
-        if _queue_has_item(queue, "episode", episode_id) or _history_has_title(history, alternative.get("title", "")):
+        if _queue_has_item(queue, "episode", episode_id) or _history_has_title(
+            history, alternative.get("title", ""), job.get("started_at")
+        ):
             await sonarr.set_episodes_monitored(episode_ids, True)
             clear_pending_job()
             await log_decision({
@@ -1764,21 +2090,26 @@ async def _resume_sonarr_job(job: dict[str, Any]) -> dict[str, Any]:
         if alternative.get("guid") and alternative.get("indexerId") is not None:
             job["step"] = "before_grab"
             save_pending_job(job)
-            try:
-                await sonarr.grab_release(alternative["guid"], int(alternative["indexerId"]))
-                grabbed = True
-            except Exception as exc:
-                grab_error = str(exc)
-                logger.warning(f"Resume grab failed for episode {episode_id}: {exc}")
-        if not grabbed:
-            job["step"] = "before_search"
-            save_pending_job(job)
-            await sonarr.search_episode(episode_ids)
+            grabbed, grab_error, chosen = await _grab_evidence_qualified_sonarr(
+                sonarr,
+                episode_id,
+                alternative,
+                job.get("coverage") or {},
+                job.get("providers") or [],
+                job.get("release_title") or "",
+                job.get("download_id") or "",
+            )
+            if chosen:
+                alternative = chosen
+                job["alternative"] = chosen
         queued = _queue_has_item(await sonarr.get_queue(), "episode", episode_id)
-        clear_pending_job()
+        if grabbed or queued:
+            clear_pending_job()
+        else:
+            _schedule_replacement_retry(job, grab_error or "replacement was not queued")
         await log_decision({
-            "action": "resume",
-            "reason": "grabbed" if grabbed or queued else "searched",
+            "action": "resume" if grabbed or queued else "unresolved",
+            "reason": "grabbed" if grabbed or queued else "replacement_retry_scheduled",
             "media_type": "episode",
             "episode_id": episode_id,
             "alternative": alternative,

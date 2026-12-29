@@ -169,7 +169,7 @@ For each imported movie or episode:
    - A release is usable when `approved` is true, or when every rejection is only about the file already on disk. Radarr v7.1 and Sonarr v4 emit those existing-file reasons from `UpgradeDiskSpecification`, including `Existing file meets cutoff`, equal or higher quality/revision, custom format score, and upgrades not allowed. After the current file is deleted, those cutoff rejections no longer apply, and `POST /api/v3/release` still grabs the cached search result by `guid` and `indexerId` without requiring `approved`.
    - Any other rejection still disqualifies the release: blocklisted, quality not wanted in the profile, custom format score below the profile minimum (including an AV1 ban), unable to parse, unknown movie or series, size limits, already in queue, no seeders, and anything unrecognized. Rejections may be strings or objects with a `reason` or `message` field.
    - Titles are compared after normalization, so the same release name from another indexer is excluded. Rejected titles are stored per movie id or episode id in `state.json`.
-   - Search Bazarr first. A usable release is chosen only when there is evidence that it improves subtitle coverage. Evidence is either a Bazarr provider result whose `release_info` matches the alternative's release group and source, or an alternative title that explicitly names the needed language or multi-subs. Bazarr+ scores and `matches` are computed against the current file, so they are not reused as scores for the alternative. A streaming WEB-DL custom format is not evidence.
+   - Search Bazarr first. A usable release is chosen only when there is evidence that it improves subtitle coverage. Evidence is either a Bazarr provider result whose `release_info` matches the alternative's release group and source, or an alternative title that explicitly names the needed subtitle language. Bare `MULTi`, `multisub`, and `multi-subs` are not language evidence, and a language word that describes audio (`dubbed`, `dual audio`) is not subtitle evidence. The release group must match as a whole token after stripping media or subtitle extensions. Bazarr+ scores and `matches` are computed against the current file, so a matching subtitle is not required to meet `MIN_SCORE_MOVIE` or `MIN_SCORE_EPISODE`; a subtitle made for the alternative can score low against the current file. A streaming WEB-DL custom format is not evidence.
    - Replace only when that evidence covers every language the current file already covers and at least one missing language. Rank qualifying releases by languages covered, then custom format score, quality, and seeders.
    - This evidence is a prediction, not a guarantee. The import check still runs after the replacement is imported.
    - If Bazarr is unreachable or its search errors, **KEEP** the current file. A search error is never treated as "no subtitles".
@@ -184,8 +184,9 @@ For each imported movie or episode:
      - Delete the imported file
      - Set the movie or episode monitored again
      - Grab the best qualifying alternative directly (`POST /api/v3/release`)
-     - Fall back to `MoviesSearch` / `EpisodeSearch` only if the direct grab fails
-     - If the grab fails and nothing is queued for that item, log `grab_failed`
+     - If that grab fails, retry it, then grab another release that already passed the same evidence rules
+     - Do not run an unrestricted `MoviesSearch` / `EpisodeSearch`, which could grab a release that never passed the evidence check
+     - If nothing qualified is queued, keep the pending job, retry with bounded backoff, log `grab_failed`, and show the unresolved job on `/status`
 
 Each decision records per-language detail in `decisions.log` and `/status` `recent_decisions`: for `en` and `pt-BR`, the source is an embedded track (`index`/`codec`), a Bazarr provider (`provider`/`score`), or `missing`.
 
@@ -197,7 +198,7 @@ All stored in `/config`:
 - `decisions.log` - Structured log of all decisions (JSONL)
 - `whisper_queue.jsonl` - Items marked for local Whisper processing
 - `webhook_queue.json` - Download webhooks that were accepted and not yet finished. They are restored after a restart.
-- `pending_job.json` - The replacement step in progress. Written before blocklist, delete, grab, and search. On startup the service checks the Radarr or Sonarr queue and grab history, then re-monitors and grabs or searches only if the file is gone and nothing was queued.
+- `pending_job.json` - The replacement step in progress. Written before blocklist, delete, and grab, and kept if the replacement is still unresolved. On startup the service checks the Radarr or Sonarr queue and only counts grab history dated at or after the job timestamp. An older grab of the same title does not clear the job. If the file is gone and nothing was queued, it re-monitors and retries the evidence-qualified grab.
 
 ## Shutdown
 

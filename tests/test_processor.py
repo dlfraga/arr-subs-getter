@@ -1062,9 +1062,14 @@ class TestSafeRejectPath:
             await process_radarr_event(radarr_download_event)
 
         mock_radarr.delete_movie_file.assert_awaited()
-        mock_radarr.search_movie.assert_awaited_with(123)
+        mock_radarr.search_movie.assert_not_called()
         reasons = [call.args[0]["reason"] for call in mock_log.call_args_list]
         assert "grab_failed" in reasons
+        from src.journal import load_pending_job
+        pending = load_pending_job(temp_config_dir)
+        assert pending is not None
+        assert pending["step"] == "retry_grab"
+        assert pending["unresolved"] is False
 
     @pytest.mark.asyncio
     async def test_sonarr_no_alternative_and_direct_grab(
@@ -1444,3 +1449,68 @@ class TestSubtitleEvidenceAlternatives:
         assert decision["reason"] == "keep_no_better_alternative"
         assert decision["passed_over"]
         mock_sonarr.delete_episode_file.assert_not_called()
+
+    def test_paper_tiger_multi_is_not_subtitle_evidence(self):
+        from src.processor import alternative_subtitle_evidence, pick_better_alternative
+
+        title = "Paper.Tiger.2026.MULTi.CA.1080p.WEB.H264-SUPPLY"
+        assert alternative_subtitle_evidence(title, []) == {}
+        coverage = {"en": {"source": "embedded"}, "pt-BR": None}
+        chosen, passed_over = pick_better_alternative(
+            [_approved_alternative(title, "supply-guid", 5)],
+            coverage,
+            [],
+        )
+        assert chosen is None
+        assert passed_over[0]["reason"] == "loses_covered_language:en"
+
+    def test_multisub_marker_does_not_name_languages(self):
+        from src.processor import alternative_subtitle_evidence
+
+        assert alternative_subtitle_evidence(
+            "Paper.Tiger.2026.1080p.WEB.H264.MultiSub-SUPPLY", []
+        ) == {}
+        assert alternative_subtitle_evidence(
+            "Paper.Tiger.2026.1080p.WEB.H264.MULTI-SUBS-SUPPLY", []
+        ) == {}
+
+    def test_audio_language_words_are_not_subtitle_evidence(self):
+        from src.processor import alternative_subtitle_evidence
+
+        assert alternative_subtitle_evidence(
+            "Paper.Tiger.2026.1080p.WEB.H264.DUAL.AUDIO.ENG.PT-BR-SUPPLY", []
+        ) == {}
+        assert alternative_subtitle_evidence(
+            "Paper.Tiger.2026.1080p.WEB.H264.DUBBED.ENG-SUPPLY", []
+        ) == {}
+        evidence = alternative_subtitle_evidence(
+            "Paper.Tiger.2026.MULTi.1080p.WEB.H264.ENG.SUBS-SUPPLY", []
+        )
+        assert evidence == {"en": "title"}
+
+    def test_release_group_requires_whole_token_and_strips_extension(self):
+        from src.processor import subtitle_release_matches_alternative
+
+        assert subtitle_release_matches_alternative(
+            "Movie.2026.1080p.WEB.H264-ADHD.srt",
+            "Movie.2026.1080p.WEB.H264-DH",
+        ) is False
+        assert subtitle_release_matches_alternative(
+            "Movie.2026.1080p.WEB.H264-DH.srt",
+            "Movie.2026.1080p.WEB.H264-DH.mkv",
+        ) is True
+
+    def test_bazarr_match_does_not_require_score_against_current_file(self):
+        from src.processor import alternative_subtitle_evidence
+
+        evidence = alternative_subtitle_evidence(
+            "Broken.Lance.2024.1080p.WEBRip.X264.AAC-LAMA",
+            [{
+                "provider": "opensubtitles",
+                "language": "pb",
+                "score": 12,
+                "forced": "False",
+                "release_info": ["Broken.Lance.2024.1080p.WEBRip.X264.AAC-LAMA.srt"],
+            }],
+        )
+        assert evidence["pt-BR"] == "bazarr_release_match"

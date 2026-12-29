@@ -150,7 +150,10 @@ async def test_resume_does_not_grab_twice_when_history_has_alternative(temp_conf
     radarr = AsyncMock()
     radarr.get_movie.return_value = {"id": 123, "hasFile": False, "monitored": True}
     radarr.get_queue.return_value = []
-    radarr.get_history.return_value = [{"sourceTitle": "Alt.ENG.PT-BR"}]
+    radarr.get_history.return_value = [{
+        "sourceTitle": "Alt.ENG.PT-BR",
+        "date": "2026-12-29T03:00:00Z",
+    }]
     radarr.close = AsyncMock()
 
     with patch.dict(os.environ, {"CONFIG_PATH": temp_config_dir}), \
@@ -160,12 +163,178 @@ async def test_resume_does_not_grab_twice_when_history_has_alternative(temp_conf
             "media_type": "movie",
             "item_id": 123,
             "step": "before_grab",
+            "started_at": "2026-12-29T02:59:00Z",
             "alternative": {"guid": "alt-guid", "indexerId": 3, "title": "Alt.ENG.PT-BR"},
         })
         result = await resume_pending_job()
 
     assert result["reason"] == "replacement_already_grabbed"
     radarr.grab_release.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_old_lama_grab_does_not_clear_pending_job(temp_config_dir):
+    radarr = AsyncMock()
+    radarr.get_movie.return_value = {"id": 123, "hasFile": False, "monitored": False}
+    radarr.get_queue.side_effect = [[], [{"movieId": 123}]]
+    radarr.get_history.return_value = [{
+        "sourceTitle": "Broken.Lance.2024.1080p.WEBRip.X264.AAC-LAMA",
+        "date": "2026-12-01T00:00:00Z",
+    }]
+    radarr.grab_release.return_value = {}
+    radarr.close = AsyncMock()
+
+    with patch.dict(os.environ, {"CONFIG_PATH": temp_config_dir}), \
+         patch("src.processor.RadarrClient", return_value=radarr), \
+         patch("src.processor.log_decision", new_callable=AsyncMock):
+        save_pending_job({
+            "media_type": "movie",
+            "item_id": 123,
+            "step": "deleted",
+            "started_at": "2026-12-29T03:00:00Z",
+            "alternative": {
+                "guid": "lama-guid",
+                "indexerId": 8,
+                "title": "Broken.Lance.2024.1080p.WEBRip.X264.AAC-LAMA",
+            },
+        })
+        result = await resume_pending_job()
+
+    assert result["action"] == "resumed"
+    radarr.grab_release.assert_awaited_once_with("lama-guid", 8)
+    assert load_pending_job(temp_config_dir) is None
+
+
+@pytest.mark.asyncio
+async def test_history_without_job_timestamp_does_not_skip_grab(temp_config_dir):
+    radarr = AsyncMock()
+    radarr.get_movie.return_value = {"id": 123, "hasFile": False, "monitored": True}
+    radarr.get_queue.side_effect = [[], [{"movieId": 123}]]
+    radarr.get_history.return_value = [{"sourceTitle": "Alt.ENG.PT-BR"}]
+    radarr.grab_release.return_value = {}
+    radarr.close = AsyncMock()
+
+    with patch.dict(os.environ, {"CONFIG_PATH": temp_config_dir}), \
+         patch("src.processor.RadarrClient", return_value=radarr), \
+         patch("src.processor.log_decision", new_callable=AsyncMock):
+        save_pending_job({
+            "media_type": "movie",
+            "item_id": 123,
+            "step": "deleted",
+            "alternative": {"guid": "alt-guid", "indexerId": 3, "title": "Alt.ENG.PT-BR"},
+        })
+        result = await resume_pending_job()
+
+    assert result["grabbed"] is True
+    radarr.grab_release.assert_awaited_once_with("alt-guid", 3)
+
+
+@pytest.mark.asyncio
+async def test_failed_direct_grab_tries_other_qualified_release(temp_config_dir):
+    from src.processor import _reject_radarr_release
+
+    radarr = AsyncMock()
+    radarr.find_grab_history_id.return_value = 999
+    radarr.get_movie.return_value = {"id": 123, "monitored": True}
+    radarr.get_queue.return_value = [{"movieId": 123}]
+    radarr.get_releases.return_value = [
+        {
+            "title": "Alt.One.ENG.PT-BR",
+            "guid": "one-guid",
+            "indexerId": 3,
+            "approved": True,
+            "rejections": [],
+        },
+        {
+            "title": "Alt.Two.ENG.PT-BR",
+            "guid": "two-guid",
+            "indexerId": 4,
+            "approved": True,
+            "rejections": [],
+        },
+    ]
+    radarr.get_blocklist.return_value = []
+
+    async def grab(guid, indexer_id):
+        if guid == "one-guid":
+            raise RuntimeError("indexer refused")
+        return {}
+
+    radarr.grab_release.side_effect = grab
+
+    with patch.dict(os.environ, {"CONFIG_PATH": temp_config_dir}), \
+         patch("src.processor.log_decision", new_callable=AsyncMock):
+        result = await _reject_radarr_release(
+            radarr,
+            123,
+            456,
+            "abc123",
+            "Current.Release",
+            {"guid": "one-guid", "indexerId": 3, "title": "Alt.One.ENG.PT-BR"},
+            {"en": None, "pt-BR": None},
+            [],
+        )
+
+    assert result["grabbed"] is True
+    assert result["alternative"]["guid"] == "two-guid"
+    radarr.search_movie.assert_not_called()
+    assert load_pending_job(temp_config_dir) is None
+
+
+@pytest.mark.asyncio
+async def test_restart_after_radarr_deletion_grabs_again(temp_config_dir):
+    radarr = AsyncMock()
+    radarr.get_movie.return_value = {"id": 123, "hasFile": False, "monitored": False}
+    radarr.get_queue.side_effect = [[], [{"movieId": 123}]]
+    radarr.get_history.return_value = []
+    radarr.grab_release.return_value = {}
+    radarr.close = AsyncMock()
+
+    with patch.dict(os.environ, {"CONFIG_PATH": temp_config_dir}), \
+         patch("src.processor.RadarrClient", return_value=radarr), \
+         patch("src.processor.log_decision", new_callable=AsyncMock):
+        save_pending_job({
+            "media_type": "movie",
+            "item_id": 123,
+            "step": "deleted",
+            "started_at": "2026-12-29T03:00:00Z",
+            "alternative": {"guid": "alt-guid", "indexerId": 3, "title": "Alt.ENG.PT-BR"},
+        })
+        result = await resume_pending_job()
+
+    assert result["grabbed"] is True
+    radarr.set_movie_monitored.assert_awaited_with(123, True)
+    radarr.search_movie.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_restart_after_sonarr_deletion_grabs_again(temp_config_dir):
+    sonarr = AsyncMock()
+    sonarr.get_episode.return_value = {"id": 200, "hasFile": False, "monitored": False}
+    sonarr.get_queue.side_effect = [[], [{"episodeId": 200}]]
+    sonarr.get_history.return_value = [{
+        "sourceTitle": "Alt.Episode.ENG.PT-BR",
+        "date": "2026-11-01T00:00:00Z",
+    }]
+    sonarr.grab_release.return_value = {}
+    sonarr.close = AsyncMock()
+
+    with patch.dict(os.environ, {"CONFIG_PATH": temp_config_dir}), \
+         patch("src.processor.SonarrClient", return_value=sonarr), \
+         patch("src.processor.log_decision", new_callable=AsyncMock):
+        save_pending_job({
+            "media_type": "episode",
+            "item_id": 200,
+            "episode_ids": [200],
+            "step": "deleted",
+            "started_at": "2026-12-29T03:00:00Z",
+            "alternative": {"guid": "ep-guid", "indexerId": 4, "title": "Alt.Episode.ENG.PT-BR"},
+        })
+        result = await resume_pending_job()
+
+    assert result["grabbed"] is True
+    sonarr.grab_release.assert_awaited_once_with("ep-guid", 4)
+    sonarr.search_episode.assert_not_called()
 
 
 @pytest.mark.asyncio
