@@ -34,6 +34,9 @@ _EXISTING_FILE_REJECTION = re.compile(
     r"not an upgrade|existing file|cutoff|custom format|revision",
     re.IGNORECASE,
 )
+_COMMAND_RUNNING = {"queued", "started"}
+_IMPORT_RETRY_DELAYS = (60, 300, 900)
+_MAX_IMPORT_SUBMISSIONS = 3
 
 
 def pack_item_id(series_id: int, season_number: int, download_id: str = "") -> str:
@@ -346,8 +349,12 @@ async def _pack_import_complete(sonarr: SonarrClient, job: dict[str, Any]) -> tu
         history = await sonarr.get_history_by_download_id(download_id)
     except Exception as exc:
         logger.warning(f"Could not read pack history for {download_id}: {exc}")
+        if _wait_elapsed(job, "first_seen_at", config.pack_complete_wait_seconds):
+            return True, "history_unavailable"
         return False, "history_unavailable"
     if not isinstance(history, list):
+        if _wait_elapsed(job, "first_seen_at", config.pack_complete_wait_seconds):
+            return True, "history_unavailable"
         return False, "history_unavailable"
     grabbed = set()
     imported = set()
@@ -380,6 +387,17 @@ async def _advance_one_pack(job: dict[str, Any], force: bool = False) -> Optiona
             await sonarr.close()
         if not complete:
             return {"action": "waiting", "reason": reason}
+        if reason == "history_unavailable":
+            await log_decision({
+                "action": "keep",
+                "reason": "pack_history_unavailable",
+                "media_type": PACK_MEDIA,
+                "series_id": job.get("series_id"),
+                "season_number": job.get("season_number"),
+                "title": job.get("series_title"),
+            })
+            _clear_pack_job(job)
+            return {"action": "keep", "reason": "pack_history_unavailable"}
         if not force and not _quiet_elapsed(job, "last_import_at") and not _wait_elapsed(
             job, "first_seen_at", config.pack_max_wait_seconds
         ):
@@ -938,12 +956,7 @@ async def _advance_pack_replacement(job: dict[str, Any], force: bool = False) ->
                 _save_pack_job(job)
                 return await _finish_replacement_pack(job)
             if not listing["files"]:
-                attempts = int(job.get("listing_attempts") or 0) + 1
-                job["listing_attempts"] = attempts
-                _save_pack_job(job)
-                if attempts < config.pack_listing_retries:
-                    return {"action": "waiting", "reason": "pack_listing_empty"}
-                return await _mark_pack_unresolved(job, "downloaded pack listing stayed empty")
+                return await _wait_for_pack_listing(job)
             job["download_episode_ids"] = listing["episode_ids"]
             job["replace_episode_ids"] = [
                 episode_id
@@ -952,36 +965,13 @@ async def _advance_pack_replacement(job: dict[str, Any], force: bool = False) ->
             ]
             job["step"] = "importing"
             job["import_requested_at"] = _now().isoformat()
-            job["import_attempts"] = 1
+            job["import_submissions"] = 0
             _save_pack_job(job)
-            await _post_manual_import(sonarr, listing["files"])
+            await _submit_manual_import(sonarr, job, listing["files"])
             return {"action": "waiting", "reason": "pack_import_requested"}
 
         if step == "importing":
-            imported = await _replacement_files_present(sonarr, job)
-            expected = set(job.get("replace_episode_ids") or [])
-            if expected and expected.issubset(imported):
-                return await _finish_replacement_pack(job)
-            started = _parse_time(job.get("import_requested_at"))
-            timed_out = bool(
-                started and (_now() - started).total_seconds() > config.pack_import_wait_seconds
-            )
-            if not timed_out:
-                listing = await _wanted_manual_files(sonarr, job)
-                if listing["files"]:
-                    job["import_attempts"] = int(job.get("import_attempts") or 0) + 1
-                    _save_pack_job(job)
-                    await _post_manual_import(sonarr, listing["files"])
-                return {"action": "waiting", "reason": "pack_importing"}
-            missing = []
-            for episode_id in expected:
-                if episode_id not in imported:
-                    missing.append(episode_id)
-            return await _mark_pack_unresolved(
-                job,
-                "replacement import did not finish",
-                missing_episode_ids=missing,
-            )
+            return await _advance_pack_import(sonarr, job)
 
         return {"action": "waiting", "reason": step}
     finally:
@@ -1061,13 +1051,157 @@ async def _wanted_manual_files(sonarr: SonarrClient, job: dict[str, Any]) -> dic
     return result
 
 
-async def _post_manual_import(sonarr: SonarrClient, files: list[dict[str, Any]]) -> None:
+def _command_status(command: Optional[dict[str, Any]]) -> str:
+    if not command:
+        return ""
+    return str(command.get("status") or "").replace(" ", "").lower()
+
+
+def _command_name(command: dict[str, Any]) -> str:
+    return str(command.get("name") or command.get("commandName") or "").replace(" ", "").lower()
+
+
+async def _running_manual_import(sonarr: SonarrClient) -> Optional[dict[str, Any]]:
+    try:
+        commands = await sonarr.get_commands()
+    except Exception as exc:
+        logger.warning(f"Could not list Sonarr commands: {exc}")
+        return None
+    for command in commands or []:
+        if not isinstance(command, dict):
+            continue
+        if _command_name(command) == "manualimport" and _command_status(command) in _COMMAND_RUNNING:
+            return command
+    return None
+
+
+async def _import_command_running(sonarr: SonarrClient, job: dict[str, Any]) -> bool:
+    command_id = job.get("import_command_id")
+    if command_id:
+        try:
+            command = await sonarr.get_command(int(command_id))
+        except Exception as exc:
+            logger.warning(f"Could not read ManualImport command {command_id}: {exc}")
+            command = None
+        if command and _command_status(command) in _COMMAND_RUNNING:
+            return True
+        if command:
+            job["import_command_id"] = None
+            _save_pack_job(job)
+            return False
+    running = await _running_manual_import(sonarr)
+    if running and running.get("id") is not None:
+        job["import_command_id"] = running["id"]
+        _save_pack_job(job)
+        return True
+    return False
+
+
+def _import_retry_delay(submissions: int) -> int:
+    index = min(max(submissions, 1), len(_IMPORT_RETRY_DELAYS)) - 1
+    return _IMPORT_RETRY_DELAYS[index]
+
+
+async def _submit_manual_import(sonarr: SonarrClient, job: dict[str, Any], files: list[dict[str, Any]]) -> None:
     if not files:
         return
+    if await _import_command_running(sonarr, job):
+        return
+    submissions = int(job.get("import_submissions") or 0)
+    if submissions >= _MAX_IMPORT_SUBMISSIONS:
+        return
+    job["import_submissions"] = submissions + 1
+    job["import_last_submitted_at"] = _now().isoformat()
+    job["import_command_id"] = None
+    _save_pack_job(job)
     try:
-        await sonarr.run_command("ManualImport", importMode="auto", files=files)
+        result = await sonarr.run_command("ManualImport", importMode="auto", files=files)
     except Exception as exc:
         logger.warning(f"Manual import of season pack failed: {exc}")
+        running = await _running_manual_import(sonarr)
+        if running and running.get("id") is not None:
+            job["import_command_id"] = running["id"]
+            _save_pack_job(job)
+        return
+    if isinstance(result, dict) and result.get("id") is not None:
+        job["import_command_id"] = result["id"]
+        _save_pack_job(job)
+
+
+def _files_for_episodes(files: list[dict[str, Any]], episode_ids: set[int]) -> list[dict[str, Any]]:
+    chosen = []
+    for item in files:
+        ids = [episode_id for episode_id in (item.get("episodeIds") or []) if episode_id in episode_ids]
+        if not ids:
+            continue
+        narrowed = dict(item)
+        narrowed["episodeIds"] = ids
+        chosen.append(narrowed)
+    return chosen
+
+
+async def _wait_for_pack_listing(job: dict[str, Any]) -> dict[str, Any]:
+    if not job.get("listing_wait_started_at"):
+        job["listing_wait_started_at"] = _now().isoformat()
+        job["listing_attempts"] = 0
+        job["listing_next_check_at"] = _now().isoformat()
+        _save_pack_job(job)
+    started = _parse_time(job.get("listing_wait_started_at"))
+    if started and (_now() - started).total_seconds() >= config.pack_listing_wait_seconds:
+        return await _mark_pack_unresolved(job, "downloaded pack listing stayed empty")
+    next_check = _parse_time(job.get("listing_next_check_at"))
+    if next_check and _now() < next_check:
+        return {"action": "waiting", "reason": "pack_listing_empty"}
+    attempts = int(job.get("listing_attempts") or 0) + 1
+    delay = min(60, 5 * (2 ** (attempts - 1)))
+    job["listing_attempts"] = attempts
+    job["listing_next_check_at"] = (_now().timestamp() + delay)
+    job["listing_next_check_at"] = datetime.fromtimestamp(
+        job["listing_next_check_at"], timezone.utc
+    ).isoformat()
+    _save_pack_job(job)
+    return {"action": "waiting", "reason": "pack_listing_empty"}
+
+
+async def _advance_pack_import(sonarr: SonarrClient, job: dict[str, Any]) -> dict[str, Any]:
+    imported = await _replacement_files_present(sonarr, job)
+    expected = set(job.get("replace_episode_ids") or [])
+    if expected and expected.issubset(imported):
+        return await _finish_replacement_pack(job)
+    started = _parse_time(job.get("import_requested_at"))
+    timed_out = bool(
+        started and (_now() - started).total_seconds() > config.pack_import_wait_seconds
+    )
+    if await _import_command_running(sonarr, job):
+        if timed_out:
+            missing = [episode_id for episode_id in expected if episode_id not in imported]
+            return await _mark_pack_unresolved(
+                job,
+                "replacement import did not finish",
+                missing_episode_ids=missing,
+            )
+        return {"action": "waiting", "reason": "pack_importing"}
+
+    missing = {episode_id for episode_id in expected if episode_id not in imported}
+    submissions = int(job.get("import_submissions") or 0)
+    last_submitted = _parse_time(job.get("import_last_submitted_at"))
+    delay = _import_retry_delay(submissions or 1)
+    delay_elapsed = last_submitted is None or (_now() - last_submitted).total_seconds() >= delay
+
+    if timed_out or (submissions >= _MAX_IMPORT_SUBMISSIONS and delay_elapsed):
+        return await _mark_pack_unresolved(
+            job,
+            "replacement import did not finish",
+            missing_episode_ids=sorted(missing),
+        )
+    if submissions >= _MAX_IMPORT_SUBMISSIONS or not delay_elapsed:
+        return {"action": "waiting", "reason": "pack_importing"}
+
+    listing = await _wanted_manual_files(sonarr, job)
+    files = _files_for_episodes(listing["files"], missing)
+    if files:
+        await _submit_manual_import(sonarr, job, files)
+    return {"action": "waiting", "reason": "pack_importing"}
 
 
 async def _replacement_files_present(sonarr: SonarrClient, job: dict[str, Any]) -> set[int]:
