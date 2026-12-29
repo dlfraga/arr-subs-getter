@@ -9,7 +9,8 @@ CONFIG_DIR="$(mktemp -d)"
 
 cleanup() {
   docker rm -f "$NAME" >/dev/null 2>&1 || true
-  rm -rf "$CONFIG_DIR"
+  # The container writes /config as PUID 99, so the runner user may not own those files.
+  rm -rf "$CONFIG_DIR" 2>/dev/null || sudo rm -rf "$CONFIG_DIR" || true
 }
 trap cleanup EXIT
 
