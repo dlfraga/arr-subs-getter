@@ -50,11 +50,14 @@ class RadarrClient:
         tag_map = {t["id"]: t["label"].lower() for t in tags}
         return [tag_map.get(tid, "") for tid in tag_ids if tid in tag_map]
     
-    async def get_history(self, movie_id: int, event_type: str = "grabbed") -> list[dict[str, Any]]:
+    async def get_history(self, movie_id: int, event_type: Optional[str] = "grabbed") -> list[dict[str, Any]]:
         session = await self._get_session()
+        params = {"movieId": movie_id}
+        if event_type:
+            params["eventType"] = event_type
         async with session.get(
             f"{self.url}/api/v3/history/movie",
-            params={"movieId": movie_id, "eventType": event_type},
+            params=params,
             headers=self.headers
         ) as resp:
             resp.raise_for_status()

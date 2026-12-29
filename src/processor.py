@@ -12,6 +12,7 @@ from .journal import (
     append_webhook,
     clear_pending_job,
     load_pending_job,
+    load_pending_jobs,
     load_webhook_queue,
     remove_webhook,
     save_pending_job,
@@ -1279,19 +1280,25 @@ async def _find_sonarr_alternative(
     )
 
 
+def _as_list(value: Any) -> list:
+    return value if isinstance(value, list) else []
+
+
+def _queue_item_matches(item: dict[str, Any], media_type: str, item_id: int) -> bool:
+    if media_type == "movie":
+        return item.get("movieId") == item_id
+    if item.get("episodeId") == item_id:
+        return True
+    episode = item.get("episode") or {}
+    if episode.get("id") == item_id:
+        return True
+    return item_id in (item.get("episodeIds") or [])
+
+
 def _queue_has_item(queue: list[dict[str, Any]], media_type: str, item_id: int) -> bool:
-    for item in queue or []:
-        if media_type == "movie" and item.get("movieId") == item_id:
+    for item in _as_list(queue):
+        if isinstance(item, dict) and _queue_item_matches(item, media_type, item_id):
             return True
-        if media_type != "movie":
-            if item.get("episodeId") == item_id:
-                return True
-            episode = item.get("episode") or {}
-            if episode.get("id") == item_id:
-                return True
-            episode_ids = item.get("episodeIds") or []
-            if item_id in episode_ids:
-                return True
     return False
 
 
@@ -1323,8 +1330,8 @@ def _pending_job(
     return job
 
 
-HISTORY_CLOCK_SKEW = timedelta(seconds=120)
 RETRY_DELAYS_SECONDS = (15, 30, 60, 120, 300)
+GRAB_CONFIRM_ATTEMPTS = 3
 
 
 def _parse_utc(value: Any) -> Optional[datetime]:
@@ -1342,29 +1349,164 @@ def _parse_utc(value: Any) -> Optional[datetime]:
     return parsed.astimezone(timezone.utc)
 
 
-def _history_has_title(
-    history: list[dict[str, Any]],
-    title: str,
-    started_at: Any = None,
-) -> bool:
-    """Count a grab only when it is dated at or after this pending job.
+def _event_type(event: dict[str, Any]) -> str:
+    return str(event.get("eventType") or "").strip().lower()
 
-    A job saved without a timestamp cannot use history: an older grab of the
-    same title must not clear the job. Queue membership is checked separately.
-    """
-    wanted = (title or "").strip().lower()
-    started = _parse_utc(started_at)
-    if not wanted or started is None:
-        return False
-    earliest = started - HISTORY_CLOCK_SKEW
-    for event in history or []:
-        source = str(event.get("sourceTitle") or event.get("title") or "").strip().lower()
-        if source != wanted:
+
+def _history_ids(history: Any) -> list[int]:
+    ids = []
+    for event in _as_list(history):
+        if isinstance(event, dict) and event.get("id") is not None:
+            try:
+                ids.append(int(event["id"]))
+            except (TypeError, ValueError):
+                continue
+    return ids
+
+
+def _titles_match(left: Any, right: Any) -> bool:
+    wanted = str(left or "").strip().lower()
+    source = str(right or "").strip().lower()
+    return bool(wanted) and wanted == source
+
+
+def _failed_download_ids(history: Any) -> set[str]:
+    failed = set()
+    for event in _as_list(history):
+        if not isinstance(event, dict):
             continue
-        grabbed_at = _parse_utc(event.get("date") or event.get("grabbed") or event.get("timestamp"))
-        if grabbed_at is not None and grabbed_at >= earliest:
-            return True
-    return False
+        if _event_type(event) not in {"downloadfailed", "download_failed"}:
+            continue
+        download_id = event.get("downloadId")
+        if download_id:
+            failed.add(str(download_id))
+    return failed
+
+
+def _queue_item_failed(item: dict[str, Any]) -> bool:
+    status = str(item.get("status") or "").strip().lower()
+    tracked = str(item.get("trackedDownloadState") or "").strip().lower()
+    return status == "failed" or tracked in {"failed", "failedpending"}
+
+
+def _queue_item_import_blocked(item: dict[str, Any]) -> bool:
+    tracked = str(item.get("trackedDownloadState") or "").strip().lower()
+    status = str(item.get("status") or "").strip().lower()
+    messages = " ".join(
+        str(part)
+        for part in (
+            item.get("errorMessage"),
+            item.get("statusMessages"),
+            item.get("trackedDownloadStatus"),
+        )
+        if part
+    ).lower()
+    return tracked == "importblocked" or "not an upgrade" in messages or status == "warning" and "upgrade" in messages
+
+
+def _queue_download_ids(queue: Any) -> list[str]:
+    ids = []
+    for item in _as_list(queue):
+        if isinstance(item, dict) and item.get("downloadId"):
+            ids.append(str(item["downloadId"]))
+    return ids
+
+
+def _queue_replacement(
+    queue: Any,
+    media_type: str,
+    item_id: int,
+    title: str,
+    failed_ids: set[str],
+    original_download_id: str = "",
+    known_queue_ids: Any = None,
+) -> Optional[dict[str, Any]]:
+    known = {str(value) for value in (known_queue_ids or [])}
+    for item in _as_list(queue):
+        if not isinstance(item, dict) or not _queue_item_matches(item, media_type, item_id):
+            continue
+        download_id = str(item.get("downloadId") or "")
+        if download_id and download_id in failed_ids:
+            continue
+        if original_download_id and download_id == str(original_download_id):
+            continue
+        if download_id and download_id in known:
+            continue
+        if _queue_item_failed(item):
+            continue
+        item_title = item.get("title") or item.get("sourceTitle") or ""
+        if title and not _titles_match(title, item_title):
+            continue
+        if not title and not download_id:
+            continue
+        return item
+    return None
+
+
+def _new_grab_event(history: Any, known_ids: Any, title: str) -> Optional[dict[str, Any]]:
+    """Return a grab recorded after the pre-grab snapshot. Clock time is ignored."""
+    if known_ids is None:
+        return None
+    known = set()
+    for value in known_ids or []:
+        try:
+            known.add(int(value))
+        except (TypeError, ValueError):
+            continue
+    for event in _as_list(history):
+        if not isinstance(event, dict) or event.get("id") is None:
+            continue
+        try:
+            event_id = int(event["id"])
+        except (TypeError, ValueError):
+            continue
+        if event_id in known:
+            continue
+        event_type = _event_type(event)
+        if event_type and event_type not in {"grabbed", "1"}:
+            continue
+        source = event.get("sourceTitle") or event.get("title") or ""
+        if title and source and not _titles_match(title, source):
+            continue
+        if title and not source:
+            continue
+        return event
+    return None
+
+
+def _replacement_state(
+    history: Any,
+    queue: Any,
+    media_type: str,
+    item_id: int,
+    title: str,
+    known_ids: Any,
+    download_id: str = "",
+    original_download_id: str = "",
+    known_queue_ids: Any = None,
+) -> dict[str, Any]:
+    failed_ids = _failed_download_ids(history)
+    grab = _new_grab_event(history, known_ids, title)
+    queued = _queue_replacement(
+        queue, media_type, item_id, title, failed_ids, original_download_id, known_queue_ids
+    )
+    replacement_id = str(download_id or "")
+    if grab and grab.get("downloadId"):
+        replacement_id = str(grab.get("downloadId"))
+    elif queued and queued.get("downloadId"):
+        replacement_id = str(queued.get("downloadId"))
+    failed = bool(replacement_id and replacement_id in failed_ids)
+    if queued and _queue_item_failed(queued):
+        failed = True
+    confirmed = (not failed) and (queued is not None or grab is not None)
+    return {
+        "confirmed": confirmed,
+        "failed": failed,
+        "queued": queued is not None and not failed,
+        "download_id": replacement_id,
+        "import_blocked": bool(queued and _queue_item_import_blocked(queued) and not failed),
+        "history_id": grab.get("id") if grab else None,
+    }
 
 
 def _schedule_replacement_retry(job: dict[str, Any], error: str) -> dict[str, Any]:
@@ -1431,44 +1573,119 @@ def _qualified_release_choices(
     return qualified
 
 
-async def _grab_evidence_qualified_radarr(
-    radarr: RadarrClient,
-    movie_id: int,
+async def _load_replacement_view(client, item_id: int) -> tuple[list, list]:
+    history = _as_list(await client.get_history(item_id, ""))
+    queue = _as_list(await client.get_queue())
+    return history, queue
+
+
+async def _confirm_replacement(
+    client,
+    media_type: str,
+    item_id: int,
+    title: str,
+    known_ids: Any,
+    download_id: str = "",
+    original_download_id: str = "",
+    known_queue_ids: Any = None,
+) -> dict[str, Any]:
+    history, queue = await _load_replacement_view(client, item_id)
+    return _replacement_state(
+        history,
+        queue,
+        media_type,
+        item_id,
+        title,
+        known_ids,
+        download_id,
+        original_download_id,
+        known_queue_ids,
+    )
+
+
+async def _grab_one_confirmed(
+    client,
+    media_type: str,
+    item_id: int,
+    candidate: dict[str, Any],
+    known_ids: Any,
+    original_download_id: str = "",
+    known_queue_ids: Any = None,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Grab one release. Re-check queue and new history before every attempt."""
+    title = candidate.get("title") or candidate.get("releaseTitle") or ""
+    state = await _confirm_replacement(
+        client, media_type, item_id, title, known_ids, "", original_download_id, known_queue_ids
+    )
+    if state["confirmed"]:
+        return True, "", state
+    if state["failed"]:
+        return False, "replacement download failed", state
+
+    errors = []
+    for attempt in range(2):
+        state = await _confirm_replacement(
+            client, media_type, item_id, title, known_ids, "", original_download_id, known_queue_ids
+        )
+        if state["confirmed"]:
+            return True, "", state
+        if state["failed"]:
+            return False, "replacement download failed", state
+        try:
+            await client.grab_release(candidate["guid"], int(candidate["indexerId"]))
+            logger.info(f"Grabbed alternative release '{title}' for {media_type} {item_id}")
+        except Exception as exc:
+            errors.append(str(exc))
+            logger.warning(f"Grab attempt {attempt + 1} failed for {media_type} {item_id}: {exc}")
+        for _ in range(GRAB_CONFIRM_ATTEMPTS):
+            state = await _confirm_replacement(
+                client, media_type, item_id, title, known_ids, "", original_download_id, known_queue_ids
+            )
+            if state["confirmed"]:
+                return True, "", state
+            if state["failed"]:
+                return False, "replacement download failed", state
+            await asyncio.sleep(1)
+    return False, "; ".join(errors) or "replacement was not queued", state
+
+
+async def _grab_evidence_qualified(
+    client,
+    media_type: str,
+    item_id: int,
     alternative: dict[str, Any],
     coverage: dict[str, Any],
     providers: list,
     release_title: str,
     download_id: str,
-) -> tuple[bool, str, Optional[dict[str, Any]]]:
-    """Retry the chosen grab, then other releases that already passed the evidence rules."""
+    known_ids: Any,
+    known_queue_ids: Any = None,
+) -> tuple[bool, str, Optional[dict[str, Any]], dict[str, Any]]:
+    """Grab the chosen release, then other evidence-qualified releases. Never search unrestricted."""
     errors = []
     ordered = [alternative]
-    try:
-        await radarr.grab_release(alternative["guid"], int(alternative["indexerId"]))
-        logger.info(f"Grabbed alternative release '{alternative.get('title')}' for movie {movie_id}")
-        return True, "", alternative
-    except Exception as exc:
-        errors.append(str(exc))
-        logger.warning(f"Direct grab failed for movie {movie_id}: {exc}")
+    grabbed, grab_error, state = await _grab_one_confirmed(
+        client, media_type, item_id, alternative, known_ids, download_id, known_queue_ids
+    )
+    if grabbed:
+        return True, "", alternative, state
+    if grab_error:
+        errors.append(grab_error)
 
     try:
-        await radarr.grab_release(alternative["guid"], int(alternative["indexerId"]))
-        logger.info(f"Retried grab of '{alternative.get('title')}' for movie {movie_id}")
-        return True, "", alternative
-    except Exception as exc:
-        errors.append(str(exc))
-        logger.warning(f"Retry grab failed for movie {movie_id}: {exc}")
-
-    try:
-        releases = await radarr.get_releases(movie_id)
-        blocklist = await radarr.get_blocklist()
-        rejected_titles = await state_manager.get_rejected_titles("movie", movie_id)
+        releases = await client.get_releases(item_id)
+        blocklist = await client.get_blocklist()
+        rejected_titles = await state_manager.get_rejected_titles(
+            "movie" if media_type == "movie" else "episode", item_id
+        )
         ordered.extend(_qualified_release_choices(
             releases, release_title, download_id, coverage, providers, rejected_titles, blocklist
         ))
     except Exception as exc:
         errors.append(str(exc))
-        logger.warning(f"Could not list evidence-qualified Radarr alternatives for movie {movie_id}: {exc}")
+        logger.warning(
+            f"Could not list evidence-qualified alternatives for {media_type} {item_id}: {exc}"
+        )
 
     seen = {(alternative.get("guid"), alternative.get("indexerId"))}
     for candidate in ordered[1:]:
@@ -1478,78 +1695,187 @@ async def _grab_evidence_qualified_radarr(
         seen.add(key)
         if not evaluate_alternative(candidate, coverage, providers)["qualifies"]:
             continue
-        try:
-            await radarr.grab_release(candidate["guid"], int(candidate["indexerId"]))
-            chosen = {
-                "guid": candidate.get("guid"),
-                "indexerId": candidate.get("indexerId"),
-                "title": candidate.get("title") or candidate.get("releaseTitle") or "",
-            }
-            logger.info(f"Grabbed evidence-qualified fallback '{chosen['title']}' for movie {movie_id}")
-            return True, "", chosen
-        except Exception as exc:
-            errors.append(str(exc))
-            logger.warning(f"Fallback grab failed for movie {movie_id}: {exc}")
-    return False, "; ".join(errors), None
-
-
-async def _grab_evidence_qualified_sonarr(
-    sonarr: SonarrClient,
-    episode_id: int,
-    alternative: dict[str, Any],
-    coverage: dict[str, Any],
-    providers: list,
-    release_title: str,
-    download_id: str,
-) -> tuple[bool, str, Optional[dict[str, Any]]]:
-    errors = []
-    try:
-        await sonarr.grab_release(alternative["guid"], int(alternative["indexerId"]))
-        logger.info(f"Grabbed alternative release '{alternative.get('title')}' for episode {episode_id}")
-        return True, "", alternative
-    except Exception as exc:
-        errors.append(str(exc))
-        logger.warning(f"Direct grab failed for episode {episode_id}: {exc}")
-
-    try:
-        await sonarr.grab_release(alternative["guid"], int(alternative["indexerId"]))
-        logger.info(f"Retried grab of '{alternative.get('title')}' for episode {episode_id}")
-        return True, "", alternative
-    except Exception as exc:
-        errors.append(str(exc))
-        logger.warning(f"Retry grab failed for episode {episode_id}: {exc}")
-
-    try:
-        releases = await sonarr.get_releases(episode_id)
-        blocklist = await sonarr.get_blocklist()
-        rejected_titles = await state_manager.get_rejected_titles("episode", episode_id)
-        choices = _qualified_release_choices(
-            releases, release_title, download_id, coverage, providers, rejected_titles, blocklist
+        chosen = {
+            "guid": candidate.get("guid"),
+            "indexerId": candidate.get("indexerId"),
+            "title": candidate.get("title") or candidate.get("releaseTitle") or "",
+        }
+        grabbed, grab_error, state = await _grab_one_confirmed(
+            client, media_type, item_id, chosen, known_ids, download_id, known_queue_ids
         )
-    except Exception as exc:
-        errors.append(str(exc))
-        choices = []
-        logger.warning(f"Could not list evidence-qualified Sonarr alternatives for episode {episode_id}: {exc}")
+        if grabbed:
+            logger.info(
+                f"Grabbed evidence-qualified fallback '{chosen['title']}' for {media_type} {item_id}"
+            )
+            return True, "", chosen, state
+        if grab_error:
+            errors.append(grab_error)
+    return False, "; ".join(errors), None, {"confirmed": False, "failed": False, "download_id": ""}
 
-    seen = {(alternative.get("guid"), alternative.get("indexerId"))}
-    for candidate in choices:
-        key = (candidate.get("guid"), candidate.get("indexerId"))
-        if key in seen or not candidate.get("guid") or candidate.get("indexerId") is None:
-            continue
-        seen.add(key)
-        try:
-            await sonarr.grab_release(candidate["guid"], int(candidate["indexerId"]))
-            chosen = {
-                "guid": candidate.get("guid"),
-                "indexerId": candidate.get("indexerId"),
-                "title": candidate.get("title") or candidate.get("releaseTitle") or "",
-            }
-            logger.info(f"Grabbed evidence-qualified fallback '{chosen['title']}' for episode {episode_id}")
-            return True, "", chosen
-        except Exception as exc:
-            errors.append(str(exc))
-            logger.warning(f"Fallback grab failed for episode {episode_id}: {exc}")
-    return False, "; ".join(errors), None
+
+async def _original_file_still_present(client, media_type: str, item_id: int, file_id: Optional[int]) -> tuple[bool, bool]:
+    """Return (original file still present, a different file is already imported)."""
+    if media_type == "movie":
+        item = await client.get_movie(item_id)
+        current_id = item.get("movieFileId")
+    else:
+        item = await client.get_episode(item_id)
+        current_id = item.get("episodeFileId")
+    if item.get("hasFile") and file_id and current_id and int(current_id) != int(file_id):
+        return False, True
+    if item.get("hasFile") is False:
+        return False, False
+    return True, False
+
+
+async def _delete_original_file(client, media_type: str, file_id: Optional[int]) -> None:
+    if not file_id:
+        return
+    if media_type == "movie":
+        await client.delete_movie_file(file_id)
+        logger.info("Deleted movie file from Radarr")
+    else:
+        await client.delete_episode_file(file_id)
+        logger.info("Deleted episode file from Sonarr")
+
+
+async def _remonitor(client, media_type: str, item_id: int, episode_ids: Optional[list[int]]) -> bool:
+    if media_type == "movie":
+        await client.set_movie_monitored(item_id, True)
+        movie = await client.get_movie(item_id)
+        monitored = bool(movie.get("monitored"))
+        if not monitored:
+            logger.warning(f"Movie {item_id} is still unmonitored after re-monitor")
+        return monitored
+    ids = episode_ids or [item_id]
+    await client.set_episodes_monitored(ids, True)
+    monitored = True
+    for episode_id in ids:
+        episode = await client.get_episode(episode_id)
+        if not episode.get("monitored", False):
+            monitored = False
+            logger.warning(f"Episode {episode_id} is still unmonitored after re-monitor")
+    return monitored
+
+
+async def _finish_after_confirmed_grab(
+    client,
+    job: dict[str, Any],
+    state: dict[str, Any],
+) -> dict[str, Any]:
+    """Delete the original file only after the replacement grab is confirmed."""
+    media_type = job["media_type"]
+    item_id = int(job["item_id"])
+    file_id = job.get("file_id")
+    job["replacement_download_id"] = state.get("download_id") or job.get("replacement_download_id") or ""
+    job["step"] = "grabbed"
+    save_pending_job(job)
+
+    original_present, replacement_imported = await _original_file_still_present(
+        client, media_type, item_id, file_id
+    )
+    if replacement_imported:
+        clear_pending_job(media_type, item_id)
+        return {"kept": False, "grabbed": True, "queued": True, "imported": True}
+
+    if state.get("failed") and original_present:
+        clear_pending_job(media_type, item_id)
+        return {
+            "kept": True,
+            "grabbed": False,
+            "queued": False,
+            "grab_error": "replacement download failed before the current file was removed",
+        }
+
+    if state.get("import_blocked") and original_present:
+        logger.warning(
+            "Replacement import is blocked while the current file is still present for %s %s",
+            media_type,
+            item_id,
+        )
+
+    job["step"] = "before_delete"
+    save_pending_job(job)
+    if original_present:
+        await _delete_original_file(client, media_type, file_id)
+    job["step"] = "watching"
+    save_pending_job(job)
+    monitored = await _remonitor(client, media_type, item_id, job.get("episode_ids"))
+    return {
+        "kept": False,
+        "grabbed": True,
+        "queued": True,
+        "monitored": monitored,
+        "grab_error": "",
+        "alternative": job.get("alternative"),
+    }
+
+
+async def _reject_with_grab_first(
+    client,
+    *,
+    media_type: str,
+    item_id: int,
+    file_id: Optional[int],
+    download_id: str,
+    release_title: str,
+    alternative: dict[str, Any],
+    coverage: Optional[dict[str, Any]],
+    providers: Optional[list],
+    episode_ids: Optional[list[int]] = None,
+) -> dict[str, Any]:
+    history = _as_list(await client.get_history(item_id, ""))
+    known_ids = _history_ids(history)
+    known_queue_ids = _queue_download_ids(await client.get_queue())
+    job = _pending_job(
+        media_type=media_type,
+        item_id=item_id,
+        step="before_grab",
+        file_id=file_id,
+        download_id=download_id,
+        release_title=release_title,
+        alternative=alternative,
+        episode_ids=episode_ids,
+    )
+    job["coverage"] = coverage or {}
+    job["providers"] = providers or []
+    job["known_history_ids"] = known_ids
+    job["known_queue_download_ids"] = known_queue_ids
+    job["tried_guids"] = []
+    save_pending_job(job)
+
+    grabbed, grab_error, chosen, state = await _grab_evidence_qualified(
+        client,
+        media_type,
+        item_id,
+        alternative,
+        coverage or {},
+        providers or [],
+        release_title,
+        download_id,
+        known_ids,
+        known_queue_ids,
+    )
+    if chosen:
+        job["alternative"] = chosen
+        job["tried_guids"] = [chosen.get("guid")]
+        alternative = chosen
+    if not grabbed:
+        clear_pending_job(media_type, item_id)
+        return {
+            "kept": True,
+            "grabbed": False,
+            "queued": False,
+            "monitored": True,
+            "grab_error": grab_error,
+            "alternative": alternative,
+        }
+
+    result = await _finish_after_confirmed_grab(client, job, state)
+    result["alternative"] = alternative
+    result.setdefault("monitored", True)
+    result.setdefault("grab_error", "")
+    return result
 
 
 async def _reject_radarr_release(
@@ -1562,64 +1888,17 @@ async def _reject_radarr_release(
     coverage: Optional[dict[str, Any]] = None,
     providers: Optional[list] = None,
 ) -> dict[str, Any]:
-    job = _pending_job(
+    return await _reject_with_grab_first(
+        radarr,
         media_type="movie",
         item_id=movie_id,
-        step="before_blocklist",
         file_id=movie_file_id,
         download_id=download_id,
         release_title=release_title,
         alternative=alternative,
+        coverage=coverage,
+        providers=providers,
     )
-    job["coverage"] = coverage or {}
-    job["providers"] = providers or []
-    save_pending_job(job)
-    grab_history_id = await radarr.find_grab_history_id(movie_id, download_id, release_title)
-    if grab_history_id:
-        await radarr.mark_failed(grab_history_id)
-        logger.info("Marked release as failed in Radarr history")
-    job["step"] = "before_delete"
-    save_pending_job(job)
-    if movie_file_id:
-        await radarr.delete_movie_file(movie_file_id)
-        logger.info("Deleted movie file from Radarr")
-    job["step"] = "deleted"
-    save_pending_job(job)
-
-    await radarr.set_movie_monitored(movie_id, True)
-    movie = await radarr.get_movie(movie_id)
-    monitored = bool(movie.get("monitored"))
-    if not monitored:
-        logger.warning(f"Movie {movie_id} is still unmonitored after re-monitor")
-    job["step"] = "before_grab"
-    save_pending_job(job)
-
-    grabbed, grab_error, chosen = await _grab_evidence_qualified_radarr(
-        radarr, movie_id, alternative, coverage or {}, providers or [], release_title, download_id
-    )
-    if chosen:
-        alternative = chosen
-        job["alternative"] = chosen
-
-    queued = False
-    try:
-        queued = _queue_has_item(await radarr.get_queue(), "movie", movie_id)
-    except Exception as exc:
-        logger.warning(f"Could not verify Radarr queue for movie {movie_id}: {exc}")
-
-    if grabbed or queued:
-        clear_pending_job()
-    else:
-        _schedule_replacement_retry(job, grab_error or "replacement was not queued")
-
-    return {
-        "grabbed": grabbed,
-        "queued": queued or grabbed,
-        "monitored": monitored,
-        "grab_error": grab_error,
-        "alternative": alternative,
-        "fallback_search": False,
-    }
 
 
 async def _reject_sonarr_release(
@@ -1633,67 +1912,18 @@ async def _reject_sonarr_release(
     coverage: Optional[dict[str, Any]] = None,
     providers: Optional[list] = None,
 ) -> dict[str, Any]:
-    job = _pending_job(
+    return await _reject_with_grab_first(
+        sonarr,
         media_type="episode",
         item_id=episode_id,
-        step="before_blocklist",
         file_id=episode_file_id,
         download_id=download_id,
         release_title=release_title,
         alternative=alternative,
+        coverage=coverage,
+        providers=providers,
         episode_ids=episode_ids,
     )
-    job["coverage"] = coverage or {}
-    job["providers"] = providers or []
-    save_pending_job(job)
-    grab_history_id = await sonarr.find_grab_history_id(episode_id, download_id, release_title)
-    if grab_history_id:
-        await sonarr.mark_failed(grab_history_id)
-        logger.info("Marked release as failed in Sonarr history")
-    job["step"] = "before_delete"
-    save_pending_job(job)
-    if episode_file_id:
-        await sonarr.delete_episode_file(episode_file_id)
-        logger.info("Deleted episode file from Sonarr")
-    job["step"] = "deleted"
-    save_pending_job(job)
-
-    await sonarr.set_episodes_monitored(episode_ids, True)
-    job["step"] = "before_grab"
-    save_pending_job(job)
-    monitored = True
-    for eid in episode_ids:
-        episode = await sonarr.get_episode(eid)
-        if not episode.get("monitored", False):
-            monitored = False
-            logger.warning(f"Episode {eid} is still unmonitored after re-monitor")
-
-    grabbed, grab_error, chosen = await _grab_evidence_qualified_sonarr(
-        sonarr, episode_id, alternative, coverage or {}, providers or [], release_title, download_id
-    )
-    if chosen:
-        alternative = chosen
-        job["alternative"] = chosen
-
-    queued = False
-    try:
-        queued = _queue_has_item(await sonarr.get_queue(), "episode", episode_id)
-    except Exception as exc:
-        logger.warning(f"Could not verify Sonarr queue for episode {episode_id}: {exc}")
-
-    if grabbed or queued:
-        clear_pending_job()
-    else:
-        _schedule_replacement_retry(job, grab_error or "replacement was not queued")
-
-    return {
-        "grabbed": grabbed,
-        "queued": queued or grabbed,
-        "monitored": monitored,
-        "grab_error": grab_error,
-        "alternative": alternative,
-        "fallback_search": not grabbed,
-    }
 
 
 async def _keep_no_alternative(
@@ -1839,6 +2069,20 @@ async def _reject_or_fallback(
         return
 
     result = await reject_fn(alternative)
+    if result.get("kept"):
+        await log_decision({
+            "action": "keep",
+            "reason": "grab_unconfirmed",
+            "media_type": media_type,
+            "title": title,
+            "release": release_title,
+            "languages": languages,
+            "alternative": alternative,
+            "grab_error": result.get("grab_error", ""),
+            **extra,
+        })
+        logger.info(f"Keeping '{title}' because the replacement grab was not confirmed")
+        return
     await state_manager.increment_retry(retry_type, item_id, release_title, download_id)
     await log_decision({
         "action": "reject",
@@ -1865,7 +2109,6 @@ async def _reject_or_fallback(
             "release": release_title,
             "alternative": alternative,
             "grab_error": result.get("grab_error", ""),
-            "fallback_search": result.get("fallback_search"),
             "monitored": result.get("monitored"),
             "languages": languages,
             **extra,
@@ -1875,9 +2118,9 @@ async def _reject_or_fallback(
 
 async def _recover_missing_radarr_file(radarr: RadarrClient, movie_id: int, title: str) -> None:
     """A webhook arrived after the file was already deleted. Finish the replacement if needed."""
-    pending = load_pending_job()
-    if pending and pending.get("media_type") == "movie" and pending.get("item_id") == movie_id:
-        await resume_pending_job()
+    pending = load_pending_job(media_type="movie", item_id=movie_id)
+    if pending:
+        await _resume_one_job(pending)
         return
     try:
         queued = _queue_has_item(await radarr.get_queue(), "movie", movie_id)
@@ -1915,11 +2158,14 @@ async def _recover_missing_radarr_file(radarr: RadarrClient, movie_id: int, titl
 
 
 async def _recover_missing_sonarr_file(sonarr: SonarrClient, episode_id: int, title: str) -> None:
-    pending = load_pending_job()
-    if pending and pending.get("media_type") == "episode" and (
-        pending.get("item_id") == episode_id or episode_id in (pending.get("episode_ids") or [])
-    ):
-        await resume_pending_job()
+    pending = load_pending_job(media_type="episode", item_id=episode_id)
+    if not pending:
+        for job in load_pending_jobs().values():
+            if job.get("media_type") == "episode" and episode_id in (job.get("episode_ids") or []):
+                pending = job
+                break
+    if pending:
+        await _resume_one_job(pending)
         return
     try:
         queued = _queue_has_item(await sonarr.get_queue(), "episode", episode_id)
@@ -1958,17 +2204,27 @@ async def _recover_missing_sonarr_file(sonarr: SonarrClient, episode_id: int, ti
 
 
 async def retry_pending_replacement() -> Optional[dict[str, Any]]:
-    job = load_pending_job()
-    if not job or not _retry_due(job):
-        return None
-    if job.get("step") != "retry_grab":
-        return None
-    return await resume_pending_job()
+    last = None
+    for job in list(load_pending_jobs().values()):
+        if job.get("unresolved") and job.get("step") == "unresolved":
+            continue
+        step = job.get("step") or ""
+        if step == "retry_grab" and not _retry_due(job):
+            continue
+        if step == "watching" or step in {"grabbed", "before_delete", "deleted", "before_grab", "retry_grab"}:
+            last = await _resume_one_job(job)
+    return last
 
 
 async def resume_pending_job() -> Optional[dict[str, Any]]:
-    """Finish a replacement that stopped after a destructive step. Safe to call twice."""
-    job = load_pending_job()
+    """Finish interrupted replacements. Safe to call twice."""
+    last = None
+    for job in list(load_pending_jobs().values()):
+        last = await _resume_one_job(job)
+    return last
+
+
+async def _resume_one_job(job: dict[str, Any]) -> Optional[dict[str, Any]]:
     if not job:
         return None
     if job.get("unresolved") and job.get("step") == "unresolved":
@@ -1984,70 +2240,236 @@ async def resume_pending_job() -> Optional[dict[str, Any]]:
     return None
 
 
-async def _resume_radarr_job(job: dict[str, Any]) -> dict[str, Any]:
-    radarr = RadarrClient()
-    movie_id = int(job["item_id"])
+async def _advance_replacement(client, job: dict[str, Any], has_file: bool) -> dict[str, Any]:
+    media_type = job["media_type"]
+    item_id = int(job["item_id"])
     alternative = job.get("alternative") or {}
-    try:
-        movie = await radarr.get_movie(movie_id)
-        if movie.get("hasFile"):
-            clear_pending_job()
+    title = alternative.get("title") or ""
+    known_ids = job.get("known_history_ids")
+    state = await _confirm_replacement(
+        client,
+        media_type,
+        item_id,
+        title,
+        known_ids,
+        job.get("replacement_download_id") or "",
+        job.get("download_id") or "",
+        job.get("known_queue_download_ids"),
+    )
+    if state.get("download_id"):
+        job["replacement_download_id"] = state["download_id"]
+
+    if has_file and job.get("step") in {"watching", "deleted", "before_delete", "grabbed"}:
+        original_present, replacement_imported = await _original_file_still_present(
+            client, media_type, item_id, job.get("file_id")
+        )
+        if replacement_imported or (has_file and not original_present and job.get("step") == "watching"):
+            clear_pending_job(media_type, item_id)
+            return {"action": "cleared", "reason": "file_present"}
+        if job.get("step") == "watching" and not original_present:
+            clear_pending_job(media_type, item_id)
             return {"action": "cleared", "reason": "file_present"}
 
-        queue = await radarr.get_queue()
-        history = await radarr.get_history(movie_id, "grabbed")
-        if _queue_has_item(queue, "movie", movie_id) or _history_has_title(
-            history, alternative.get("title", ""), job.get("started_at")
-        ):
-            await radarr.set_movie_monitored(movie_id, True)
-            clear_pending_job()
-            await log_decision({
-                "action": "resume",
-                "reason": "replacement_already_grabbed",
-                "media_type": "movie",
-                "movie_id": movie_id,
-                "alternative": alternative,
-            })
-            return {"action": "cleared", "reason": "replacement_already_grabbed"}
+    if state["failed"]:
+        return await _handle_failed_replacement(client, job, has_file)
 
-        step = job.get("step") or ""
-        if step in {"before_blocklist", "before_delete"} and movie.get("hasFile") is not False:
-            # File is still present or Radarr did not say it was deleted. Do not delete again here.
-            clear_pending_job()
-            return {"action": "cleared", "reason": "file_not_confirmed_deleted"}
+    if state["confirmed"] and job.get("step") in {"before_grab", "retry_grab", None, ""}:
+        if has_file:
+            result = await _finish_after_confirmed_grab(client, job, state)
+            if result.get("kept"):
+                return {"action": "kept", "reason": "replacement_failed_file_kept"}
+            return {"action": "resumed", "grabbed": True, "queued": True}
+        job["step"] = "watching"
+        save_pending_job(job)
+        await _remonitor(client, media_type, item_id, job.get("episode_ids"))
+        return {"action": "waiting", "reason": "replacement_downloading"}
 
-        await radarr.set_movie_monitored(movie_id, True)
-        grabbed = False
-        grab_error = ""
+    if state["confirmed"] and job.get("step") in {"grabbed", "before_delete"}:
+        if has_file:
+            result = await _finish_after_confirmed_grab(client, job, state)
+            if result.get("kept"):
+                return {"action": "kept", "reason": "replacement_failed_file_kept"}
+            return {"action": "resumed", "grabbed": True, "queued": True}
+        job["step"] = "watching"
+        save_pending_job(job)
+        return {"action": "waiting", "reason": "replacement_downloading"}
+
+    if state["confirmed"] and job.get("step") in {"watching", "deleted"}:
+        if has_file:
+            original_present, replacement_imported = await _original_file_still_present(
+                client, media_type, item_id, job.get("file_id")
+            )
+            if original_present and state.get("import_blocked"):
+                await _delete_original_file(client, media_type, job.get("file_id"))
+                await _remonitor(client, media_type, item_id, job.get("episode_ids"))
+                job["step"] = "watching"
+                save_pending_job(job)
+                return {"action": "waiting", "reason": "deleted_for_blocked_import"}
+            if replacement_imported or not original_present:
+                clear_pending_job(media_type, item_id)
+                return {"action": "cleared", "reason": "file_present"}
+        await _remonitor(client, media_type, item_id, job.get("episode_ids"))
+        return {"action": "waiting", "reason": "replacement_downloading"}
+
+    if has_file and job.get("step") in {"before_grab", "retry_grab", "before_blocklist"}:
+        grabbed, grab_error, chosen, state = await _grab_evidence_qualified(
+            client,
+            media_type,
+            item_id,
+            alternative,
+            job.get("coverage") or {},
+            job.get("providers") or [],
+            job.get("release_title") or "",
+            job.get("download_id") or "",
+            known_ids if known_ids is not None else [],
+            job.get("known_queue_download_ids"),
+        )
+        if chosen:
+            job["alternative"] = chosen
+        if grabbed:
+            result = await _finish_after_confirmed_grab(client, job, state)
+            if result.get("kept"):
+                return {"action": "kept", "reason": "replacement_failed_file_kept"}
+            return {"action": "resumed", "grabbed": True, "queued": True}
+        clear_pending_job(media_type, item_id)
+        return {"action": "kept", "reason": "grab_unconfirmed", "grab_error": grab_error}
+
+    if not has_file:
+        await _remonitor(client, media_type, item_id, job.get("episode_ids"))
         if alternative.get("guid") and alternative.get("indexerId") is not None:
             job["step"] = "before_grab"
+            if job.get("known_history_ids") is None:
+                history = _as_list(await client.get_history(item_id, ""))
+                job["known_history_ids"] = _history_ids(history)
             save_pending_job(job)
-            grabbed, grab_error, chosen = await _grab_evidence_qualified_radarr(
-                radarr,
-                movie_id,
+            grabbed, grab_error, chosen, state = await _grab_evidence_qualified(
+                client,
+                media_type,
+                item_id,
                 alternative,
                 job.get("coverage") or {},
                 job.get("providers") or [],
                 job.get("release_title") or "",
                 job.get("download_id") or "",
+                job.get("known_history_ids"),
+                job.get("known_queue_download_ids"),
             )
             if chosen:
-                alternative = chosen
                 job["alternative"] = chosen
-        queued = _queue_has_item(await radarr.get_queue(), "movie", movie_id)
-        if grabbed or queued:
-            clear_pending_job()
-        else:
+            if grabbed:
+                job["replacement_download_id"] = state.get("download_id") or ""
+                job["step"] = "watching"
+                save_pending_job(job)
+                return {"action": "resumed", "grabbed": True, "queued": True}
             _schedule_replacement_retry(job, grab_error or "replacement was not queued")
-        await log_decision({
-            "action": "resume" if grabbed or queued else "unresolved",
-            "reason": "grabbed" if grabbed or queued else "replacement_retry_scheduled",
-            "media_type": "movie",
-            "movie_id": movie_id,
-            "alternative": alternative,
-            "grab_error": grab_error,
-        })
-        return {"action": "resumed", "grabbed": grabbed, "queued": queued}
+            return {"action": "resumed", "grabbed": False, "queued": False}
+        _schedule_replacement_retry(job, "no evidence-qualified replacement to grab")
+        return {"action": "unresolved", "reason": job.get("last_error", "")}
+
+    return {"action": "waiting", "reason": "replacement_in_progress"}
+
+
+async def _handle_failed_replacement(client, job: dict[str, Any], has_file: bool) -> dict[str, Any]:
+    media_type = job["media_type"]
+    item_id = int(job["item_id"])
+    failed_guid = (job.get("alternative") or {}).get("guid")
+    tried = list(job.get("tried_guids") or [])
+    if failed_guid and failed_guid not in tried:
+        tried.append(failed_guid)
+    job["tried_guids"] = tried
+
+    if has_file:
+        original_present, _replacement_imported = await _original_file_still_present(
+            client, media_type, item_id, job.get("file_id")
+        )
+        if original_present:
+            clear_pending_job(media_type, item_id)
+            await log_decision({
+                "action": "keep",
+                "reason": "replacement_download_failed",
+                "media_type": media_type,
+                "item_id": item_id,
+                "alternative": job.get("alternative"),
+            })
+            return {"action": "kept", "reason": "replacement_download_failed"}
+
+    await _remonitor(client, media_type, item_id, job.get("episode_ids"))
+    try:
+        releases = await client.get_releases(item_id)
+        blocklist = await client.get_blocklist()
+        rejected_titles = await state_manager.get_rejected_titles(
+            "movie" if media_type == "movie" else "episode", item_id
+        )
+        choices = _qualified_release_choices(
+            releases,
+            job.get("release_title") or "",
+            job.get("download_id") or "",
+            job.get("coverage") or {},
+            job.get("providers") or [],
+            rejected_titles,
+            blocklist,
+        )
+    except Exception as exc:
+        choices = []
+        logger.warning(f"Could not list another alternative for {media_type} {item_id}: {exc}")
+
+    history = _as_list(await client.get_history(item_id, ""))
+    job["known_history_ids"] = _history_ids(history)
+    for candidate in choices:
+        if candidate.get("guid") in tried:
+            continue
+        chosen = {
+            "guid": candidate.get("guid"),
+            "indexerId": candidate.get("indexerId"),
+            "title": candidate.get("title") or candidate.get("releaseTitle") or "",
+        }
+        grabbed, grab_error, state = await _grab_one_confirmed(
+            client,
+            media_type,
+            item_id,
+            chosen,
+            job["known_history_ids"],
+            job.get("download_id") or "",
+            job.get("known_queue_download_ids"),
+        )
+        if grabbed and not state.get("failed"):
+            job["alternative"] = chosen
+            job["tried_guids"] = tried + [chosen.get("guid")]
+            job["replacement_download_id"] = state.get("download_id") or ""
+            job["step"] = "watching"
+            job["unresolved"] = False
+            save_pending_job(job)
+            await log_decision({
+                "action": "resume",
+                "reason": "replacement_download_failed_trying_another",
+                "media_type": media_type,
+                "item_id": item_id,
+                "alternative": chosen,
+            })
+            return {"action": "resumed", "grabbed": True, "queued": True}
+        if grab_error:
+            logger.warning(f"Next alternative failed for {media_type} {item_id}: {grab_error}")
+
+    job["step"] = "unresolved"
+    job["unresolved"] = True
+    job["last_error"] = "replacement download failed and no other evidence-qualified release was grabbed"
+    save_pending_job(job)
+    await log_decision({
+        "action": "unresolved",
+        "reason": "replacement_download_failed",
+        "media_type": media_type,
+        "item_id": item_id,
+        "alternative": job.get("alternative"),
+    })
+    return {"action": "unresolved", "reason": "replacement_download_failed"}
+
+
+async def _resume_radarr_job(job: dict[str, Any]) -> dict[str, Any]:
+    radarr = RadarrClient()
+    movie_id = int(job["item_id"])
+    try:
+        movie = await radarr.get_movie(movie_id)
+        return await _advance_replacement(radarr, job, bool(movie.get("hasFile")))
     finally:
         await radarr.close()
 
@@ -2055,66 +2477,8 @@ async def _resume_radarr_job(job: dict[str, Any]) -> dict[str, Any]:
 async def _resume_sonarr_job(job: dict[str, Any]) -> dict[str, Any]:
     sonarr = SonarrClient()
     episode_id = int(job["item_id"])
-    episode_ids = job.get("episode_ids") or [episode_id]
-    alternative = job.get("alternative") or {}
     try:
         episode = await sonarr.get_episode(episode_id)
-        if episode.get("hasFile"):
-            clear_pending_job()
-            return {"action": "cleared", "reason": "file_present"}
-
-        queue = await sonarr.get_queue()
-        history = await sonarr.get_history(episode_id, "grabbed")
-        if _queue_has_item(queue, "episode", episode_id) or _history_has_title(
-            history, alternative.get("title", ""), job.get("started_at")
-        ):
-            await sonarr.set_episodes_monitored(episode_ids, True)
-            clear_pending_job()
-            await log_decision({
-                "action": "resume",
-                "reason": "replacement_already_grabbed",
-                "media_type": "episode",
-                "episode_id": episode_id,
-                "alternative": alternative,
-            })
-            return {"action": "cleared", "reason": "replacement_already_grabbed"}
-
-        step = job.get("step") or ""
-        if step in {"before_blocklist", "before_delete"} and episode.get("hasFile") is not False:
-            clear_pending_job()
-            return {"action": "cleared", "reason": "file_not_confirmed_deleted"}
-
-        await sonarr.set_episodes_monitored(episode_ids, True)
-        grabbed = False
-        grab_error = ""
-        if alternative.get("guid") and alternative.get("indexerId") is not None:
-            job["step"] = "before_grab"
-            save_pending_job(job)
-            grabbed, grab_error, chosen = await _grab_evidence_qualified_sonarr(
-                sonarr,
-                episode_id,
-                alternative,
-                job.get("coverage") or {},
-                job.get("providers") or [],
-                job.get("release_title") or "",
-                job.get("download_id") or "",
-            )
-            if chosen:
-                alternative = chosen
-                job["alternative"] = chosen
-        queued = _queue_has_item(await sonarr.get_queue(), "episode", episode_id)
-        if grabbed or queued:
-            clear_pending_job()
-        else:
-            _schedule_replacement_retry(job, grab_error or "replacement was not queued")
-        await log_decision({
-            "action": "resume" if grabbed or queued else "unresolved",
-            "reason": "grabbed" if grabbed or queued else "replacement_retry_scheduled",
-            "media_type": "episode",
-            "episode_id": episode_id,
-            "alternative": alternative,
-            "grab_error": grab_error,
-        })
-        return {"action": "resumed", "grabbed": grabbed, "queued": queued}
+        return await _advance_replacement(sonarr, job, bool(episode.get("hasFile")))
     finally:
         await sonarr.close()

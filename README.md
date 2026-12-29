@@ -1,6 +1,6 @@
 # arr-subs-getter
 
-A lightweight, production-ready Python webhook service for Unraid that validates subtitles on newly imported Radarr and Sonarr media. By default it requires both English and PT-BR coverage, rejects and blocklists incomplete releases up to a configurable retry cap, then either falls back to local Whisper processing or keeps an English-covered release so Bazarr can translate PT-BR.
+A lightweight, production-ready Python webhook service for Unraid that validates subtitles on newly imported Radarr and Sonarr media. By default it requires both English and PT-BR coverage, replaces incomplete releases up to a configurable retry cap, then either falls back to local Whisper processing or keeps an English-covered release so Bazarr can translate PT-BR.
 
 ## Features
 
@@ -180,13 +180,16 @@ For each imported movie or episode:
      - If English is missing, add the item to the Whisper fallback queue
    - If usable alternatives exist but none has evidence of better coverage, **KEEP** the current file with reason `keep_no_better_alternative` and log why each alternative was passed over. Missing English still goes to the Whisper queue, and missing PT-BR with English covered is noted for translation.
    - If a qualifying alternative exists and `attempts < MAX_RETRIES`:
-     - Mark the current release as failed/blocklist
-     - Delete the imported file
-     - Set the movie or episode monitored again
-     - Grab the best qualifying alternative directly (`POST /api/v3/release`)
+     - Snapshot the current grab-history ids for that movie or episode
+     - Grab the best qualifying alternative directly (`POST /api/v3/release`) while the current file is still in place. Radarr and Sonarr cache the interactive search for 30 minutes and `POST /release` does not re-check `approved` or the cutoff rejection.
+     - Confirm the grab from the queue, or from a grab-history id that was not in the snapshot. A later `downloadFailed` event for that download id is not success.
+     - Re-check the queue and new history before every retry, so a timeout after a successful grab does not grab twice
+     - If the grab cannot be confirmed, keep the current file and finish as a keep. Do not delete it.
+     - Only after the grab is confirmed, delete the original file and set the movie or episode monitored again. If a fast download already imported a different file, do not delete that new file. If import is blocked because the old file is still present, delete the old file so the import can proceed.
+     - Do not call `POST /history/failed/{id}`. That endpoint marks the release failed and, when automatic redownload is enabled, starts an unrestricted movie or episode search.
      - If that grab fails, retry it, then grab another release that already passed the same evidence rules
      - Do not run an unrestricted `MoviesSearch` / `EpisodeSearch`, which could grab a release that never passed the evidence check
-     - If nothing qualified is queued, keep the pending job, retry with bounded backoff, log `grab_failed`, and show the unresolved job on `/status`
+     - After the file is deleted, keep the pending job until the replacement imports. If that download fails, grab another evidence-qualified release or record the job as unresolved.
 
 Each decision records per-language detail in `decisions.log` and `/status` `recent_decisions`: for `en` and `pt-BR`, the source is an embedded track (`index`/`codec`), a Bazarr provider (`provider`/`score`), or `missing`.
 
@@ -198,11 +201,11 @@ All stored in `/config`:
 - `decisions.log` - Structured log of all decisions (JSONL)
 - `whisper_queue.jsonl` - Items marked for local Whisper processing
 - `webhook_queue.json` - Download webhooks that were accepted and not yet finished. They are restored after a restart.
-- `pending_job.json` - The replacement step in progress. Written before blocklist, delete, and grab, and kept if the replacement is still unresolved. On startup the service checks the Radarr or Sonarr queue and only counts grab history dated at or after the job timestamp. An older grab of the same title does not clear the job. If the file is gone and nothing was queued, it re-monitors and retries the evidence-qualified grab.
+- `pending_jobs.json` - Replacement jobs keyed by `movie:<id>` or `episode:<id>`. An older single `pending_job.json` is migrated into this file. Each job stores the grab-history ids seen before the grab. Only a new history id or download id counts as this attempt. `/status` lists every pending job. If the file is gone and the replacement download failed, the service tries another evidence-qualified release or records the job as unresolved.
 
 ## Shutdown
 
-`docker stop` sends SIGTERM to the Python process. The service stops accepting webhooks, starts no new jobs, and exits within a few seconds when it is idle or waiting. An unfinished webhook stays in `webhook_queue.json`. If a stop lands after a file was deleted and before the replacement was grabbed, the next start resumes that job without grabbing twice.
+`docker stop` sends SIGTERM to the Python process. The service stops accepting webhooks, starts no new jobs, and exits within a few seconds when it is idle or waiting. An unfinished webhook stays in `webhook_queue.json`. A stop during grab, delete, or download resumes that item's job without grabbing twice and without dropping another item's job.
 
 ## Unraid Template
 

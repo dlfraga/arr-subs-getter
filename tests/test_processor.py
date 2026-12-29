@@ -544,7 +544,24 @@ class TestLiveRejectFlow:
             mock_radarr.find_grab_history_id.return_value = 999
             mock_radarr.get_releases.return_value = [_approved_alternative()]
             mock_radarr.get_blocklist.return_value = []
-            mock_radarr.get_queue.return_value = [{"movieId": 123}]
+            queued = {"on": False}
+
+            async def grab_and_queue(*args, **kwargs):
+                queued["on"] = True
+                return {}
+
+            async def queue():
+                if not queued["on"]:
+                    return []
+                return [{
+                    "movieId": 123,
+                    "title": "Test.Movie.2024.1080p.WEB.x264.ENG.PT-BR",
+                    "downloadId": "alt-dl",
+                }]
+
+            mock_radarr.grab_release.side_effect = grab_and_queue
+            mock_radarr.get_queue.side_effect = queue
+            mock_radarr.get_history.return_value = []
             mock_radarr.close = AsyncMock()
 
             mock_bazarr = AsyncMock()
@@ -559,10 +576,10 @@ class TestLiveRejectFlow:
                 await process_radarr_event(radarr_download_event)
 
             mock_bazarr.get_movie_providers.assert_awaited_with(7)
-            mock_radarr.mark_failed.assert_awaited_with(999)
+            mock_radarr.mark_failed.assert_not_called()
+            mock_radarr.grab_release.assert_awaited_with("alt-guid", 3)
             mock_radarr.delete_movie_file.assert_awaited_with(456)
             mock_radarr.set_movie_monitored.assert_awaited_with(123, True)
-            mock_radarr.grab_release.assert_awaited_with("alt-guid", 3)
             mock_radarr.search_movie.assert_not_called()
 
             state_file = os.path.join(temp_config_dir, "state.json")
@@ -631,8 +648,24 @@ def _movie_mocks():
     mock_radarr.find_grab_history_id.return_value = 999
     mock_radarr.get_releases.return_value = [_approved_alternative()]
     mock_radarr.get_blocklist.return_value = []
-    mock_radarr.get_queue.return_value = [{"movieId": 123}]
-    mock_radarr.grab_release.return_value = {}
+    queued = {"n": 0}
+
+    async def grab_and_queue(*args, **kwargs):
+        queued["n"] += 1
+        return {}
+
+    async def queue():
+        if not queued["n"]:
+            return []
+        return [{
+            "movieId": 123,
+            "title": "Test.Movie.2024.1080p.WEB.x264.ENG.PT-BR",
+            "downloadId": f"alt-dl-{queued['n']}",
+        }]
+
+    mock_radarr.grab_release.side_effect = grab_and_queue
+    mock_radarr.get_queue.side_effect = queue
+    mock_radarr.get_history.return_value = []
     mock_radarr.set_movie_monitored.return_value = {"id": 123, "monitored": True}
     mock_radarr.close = AsyncMock()
     mock_bazarr = AsyncMock()
@@ -739,7 +772,8 @@ class TestRequiredLanguages:
             assert first["reason"] == "missing_pt_br"
             assert first["languages"]["en"]["source"] == "embedded"
             assert first["languages"]["pt-BR"] == "missing"
-            mock_radarr.mark_failed.assert_awaited()
+            mock_radarr.grab_release.assert_awaited()
+            mock_radarr.mark_failed.assert_not_called()
             mock_whisper.assert_not_called()
 
             mock_radarr.mark_failed.reset_mock()
@@ -793,7 +827,7 @@ class TestRequiredLanguages:
         assert decision["reason"] == "no_subtitles"
         assert decision["languages"]["en"] == "missing"
         assert decision["languages"]["pt-BR"] == "missing"
-        mock_radarr.mark_failed.assert_awaited_with(999)
+        mock_radarr.mark_failed.assert_not_called()
         mock_radarr.delete_movie_file.assert_awaited_with(456)
         mock_radarr.grab_release.assert_awaited_with("alt-guid", 3)
         mock_radarr.search_movie.assert_not_called()
@@ -909,7 +943,24 @@ class TestRequiredLanguages:
             _approved_alternative("Test.Series.S01E05.1080p.BluRay.x264.ENG.PT-BR", "ep-guid", 4)
         ]
         mock_sonarr.get_blocklist.return_value = []
-        mock_sonarr.get_queue.return_value = [{"episodeId": 200}]
+        mock_sonarr.get_history.return_value = []
+        queued = {"on": False}
+
+        async def grab_and_queue(*args, **kwargs):
+            queued["on"] = True
+            return {}
+
+        async def queue():
+            if not queued["on"]:
+                return []
+            return [{
+                "episodeId": 200,
+                "title": "Test.Series.S01E05.1080p.BluRay.x264.ENG.PT-BR",
+                "downloadId": "ep-dl",
+            }]
+
+        mock_sonarr.grab_release.side_effect = grab_and_queue
+        mock_sonarr.get_queue.side_effect = queue
         mock_sonarr.close = AsyncMock()
         mock_bazarr = AsyncMock()
         mock_bazarr.sync_series = AsyncMock()
@@ -1018,11 +1069,28 @@ class TestSafeRejectPath:
         mock_radarr.mark_failed.side_effect = track("mark_failed")
         mock_radarr.delete_movie_file.side_effect = track("delete")
         mock_radarr.set_movie_monitored.side_effect = track("remonitor")
-        mock_radarr.grab_release.side_effect = track("grab")
-        mock_radarr.get_movie.side_effect = [
-            {"id": 123, "title": "Test Movie", "monitored": True, "tags": []},
-            {"id": 123, "title": "Test Movie", "monitored": True, "tags": []},
-        ]
+        queued = {"on": False}
+
+        async def grab_and_track(*args, **kwargs):
+            call_order.append("grab")
+            queued["on"] = True
+            return {}
+
+        async def queue():
+            if not queued["on"]:
+                return []
+            return [{
+                "movieId": 123,
+                "title": "Test.Movie.2024.1080p.WEB.x264.ENG.PT-BR",
+                "downloadId": "alt-dl",
+            }]
+
+        mock_radarr.grab_release.side_effect = grab_and_track
+        mock_radarr.get_queue.side_effect = queue
+        mock_radarr.get_movie.return_value = {
+            "id": 123, "title": "Test Movie", "monitored": True, "tags": [], "hasFile": True, "movieFileId": 456,
+        }
+        mock_radarr.get_history.return_value = []
 
         with patch.dict(os.environ, {
             "CONFIG_PATH": temp_config_dir,
@@ -1034,7 +1102,7 @@ class TestSafeRejectPath:
              patch("src.processor.log_decision", new_callable=AsyncMock) as mock_log:
             await process_radarr_event(radarr_download_event)
 
-        assert call_order == ["mark_failed", "delete", "remonitor", "grab"]
+        assert call_order == ["grab", "delete", "remonitor"]
         mock_radarr.search_movie.assert_not_called()
         decision = mock_log.call_args[0][0]
         assert decision["action"] == "reject"
@@ -1061,15 +1129,12 @@ class TestSafeRejectPath:
              patch("src.processor.log_decision", new_callable=AsyncMock) as mock_log:
             await process_radarr_event(radarr_download_event)
 
-        mock_radarr.delete_movie_file.assert_awaited()
+        mock_radarr.delete_movie_file.assert_not_called()
         mock_radarr.search_movie.assert_not_called()
         reasons = [call.args[0]["reason"] for call in mock_log.call_args_list]
-        assert "grab_failed" in reasons
-        from src.journal import load_pending_job
-        pending = load_pending_job(temp_config_dir)
-        assert pending is not None
-        assert pending["step"] == "retry_grab"
-        assert pending["unresolved"] is False
+        assert "grab_unconfirmed" in reasons
+        from src.journal import load_pending_jobs
+        assert load_pending_jobs(temp_config_dir) == {}
 
     @pytest.mark.asyncio
     async def test_sonarr_no_alternative_and_direct_grab(
@@ -1114,8 +1179,20 @@ class TestSafeRejectPath:
         mock_sonarr.get_releases.return_value = [
             _approved_alternative("Test.Series.S01E05.1080p.BluRay.x264.ENG.PT-BR", "ep-guid", 4)
         ]
-        mock_sonarr.get_queue.return_value = [{"episodeId": 200}]
+        mock_sonarr.get_history.return_value = []
         call_order = []
+        queued = {"on": False}
+
+        async def queue():
+            if not queued["on"]:
+                return []
+            return [{
+                "episodeId": 200,
+                "title": "Test.Series.S01E05.1080p.BluRay.x264.ENG.PT-BR",
+                "downloadId": "ep-dl",
+            }]
+
+        mock_sonarr.get_queue.side_effect = queue
 
         def track(name):
             def _inner(*args, **kwargs):
@@ -1126,7 +1203,12 @@ class TestSafeRejectPath:
         mock_sonarr.mark_failed.side_effect = track("mark_failed")
         mock_sonarr.delete_episode_file.side_effect = track("delete")
         mock_sonarr.set_episodes_monitored.side_effect = track("remonitor")
-        mock_sonarr.grab_release.side_effect = track("grab")
+        async def grab_and_track(*args, **kwargs):
+            call_order.append("grab")
+            queued["on"] = True
+            return {}
+
+        mock_sonarr.grab_release.side_effect = grab_and_track
 
         with patch.dict(os.environ, {
             "CONFIG_PATH": temp_config_dir,
@@ -1138,7 +1220,7 @@ class TestSafeRejectPath:
              patch("src.processor.log_decision", new_callable=AsyncMock):
             await process_sonarr_event(sonarr_download_event)
 
-        assert call_order == ["mark_failed", "delete", "remonitor", "grab"]
+        assert call_order == ["grab", "delete", "remonitor"]
         mock_sonarr.set_episodes_monitored.assert_awaited_with([200], True)
         mock_sonarr.grab_release.assert_awaited_with("ep-guid", 4)
         mock_sonarr.search_episode.assert_not_called()

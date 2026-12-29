@@ -10,7 +10,7 @@ from typing import Any
 from aiohttp import web
 
 from .config import config
-from .journal import load_pending_job
+from .journal import load_pending_jobs
 from .processor import event_queue, resume_pending_job
 from .state import state_manager
 
@@ -67,7 +67,8 @@ async def status(request: web.Request) -> web.Response:
         "queue_depth": event_queue.depth,
         "retry_states": states,
         "whisper_fallback_items": whisper_items,
-        "pending_replacement": load_pending_job(),
+        "pending_replacement": list(load_pending_jobs().values()),
+        "pending_replacements": list(load_pending_jobs().values()),
         "recent_decisions": recent_decisions,
         "timestamp": datetime.now(timezone.utc).isoformat()
     })
