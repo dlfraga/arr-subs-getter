@@ -184,6 +184,28 @@ class SonarrClient:
             data = await resp.json()
             return data if isinstance(data, list) else []
 
+    async def get_command(self, command_id: int) -> Optional[dict[str, Any]]:
+        session = await self._get_session()
+        async with session.get(
+            f"{self.url}/api/v3/command/{int(command_id)}",
+            headers=self.headers,
+        ) as resp:
+            if resp.status == 404:
+                return None
+            resp.raise_for_status()
+            data = await resp.json()
+            return data if isinstance(data, dict) else None
+
+    async def get_commands(self) -> list[dict[str, Any]]:
+        session = await self._get_session()
+        async with session.get(
+            f"{self.url}/api/v3/command",
+            headers=self.headers,
+        ) as resp:
+            resp.raise_for_status()
+            data = await resp.json()
+            return data if isinstance(data, list) else []
+
     async def run_command(self, name: str, **payload: Any) -> dict[str, Any]:
         session = await self._get_session()
         body = {"name": name}

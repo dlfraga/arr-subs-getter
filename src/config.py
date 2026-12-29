@@ -100,8 +100,8 @@ class Config:
         return int(os.environ.get("PACK_IMPORT_WAIT_SECONDS", "1800"))
 
     @property
-    def pack_listing_retries(self) -> int:
-        return int(os.environ.get("PACK_LISTING_RETRIES", "5"))
+    def pack_listing_wait_seconds(self) -> int:
+        return int(os.environ.get("PACK_LISTING_WAIT_SECONDS", "600"))
     
     @property
     def excluded_tags(self) -> list:
