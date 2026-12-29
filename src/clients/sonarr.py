@@ -70,19 +70,36 @@ class SonarrClient:
         tag_map = {t["id"]: t["label"].lower() for t in tags}
         return [tag_map.get(tid, "") for tid in tag_ids if tid in tag_map]
     
-    async def get_history(self, episode_id: int, event_type: Optional[str] = "grabbed") -> list[dict[str, Any]]:
+    async def _paged_records(self, path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         session = await self._get_session()
-        params = {"episodeId": episode_id}
+        records: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            query = dict(params)
+            query["page"] = page
+            query["pageSize"] = 200
+            async with session.get(
+                f"{self.url}{path}",
+                params=query,
+                headers=self.headers,
+            ) as resp:
+                resp.raise_for_status()
+                data = await resp.json()
+            if isinstance(data, list):
+                return data
+            batch = data.get("records", []) if isinstance(data, dict) else []
+            records.extend(batch)
+            total = data.get("totalRecords", len(records)) if isinstance(data, dict) else len(records)
+            if not batch or len(records) >= total or len(batch) < 200:
+                break
+            page += 1
+        return records
+
+    async def get_history(self, episode_id: int, event_type: Optional[str] = "grabbed") -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"episodeId": episode_id, "sortKey": "date", "sortDirection": "descending"}
         if event_type:
             params["eventType"] = event_type
-        async with session.get(
-            f"{self.url}/api/v3/history",
-            params=params,
-            headers=self.headers
-        ) as resp:
-            resp.raise_for_status()
-            data = await resp.json()
-            return data.get("records", data) if isinstance(data, dict) else data
+        return await self._paged_records("/api/v3/history", params)
     
     async def find_grab_history_id(self, episode_id: int, download_id: str = None, source_title: str = None) -> Optional[int]:
         history = await self.get_history(episode_id, "grabbed")
@@ -173,11 +190,16 @@ class SonarrClient:
             page += 1
         return records
 
-    async def get_manual_import(self, download_id: str) -> list[dict[str, Any]]:
+    async def get_manual_import(self, download_id: str, folder: str = "") -> list[dict[str, Any]]:
         session = await self._get_session()
+        params = {"filterExistingFiles": "false"}
+        if download_id:
+            params["downloadId"] = download_id
+        if folder:
+            params["folder"] = folder
         async with session.get(
             f"{self.url}/api/v3/manualimport",
-            params={"downloadId": download_id, "filterExistingFiles": "false"},
+            params=params,
             headers=self.headers,
         ) as resp:
             resp.raise_for_status()
@@ -268,16 +290,30 @@ class SonarrClient:
         return records
 
     async def get_queue(self) -> list[dict[str, Any]]:
+        return await self._paged_records("/api/v3/queue", {})
+
+    async def remove_queue_item(
+        self,
+        queue_id: int,
+        blocklist: bool = True,
+        skip_redownload: bool = True,
+        remove_from_client: bool = True,
+    ) -> None:
+        """Remove a queued download. skipRedownload keeps Sonarr from searching again.
+
+        QueueController.Remove calls FailedDownloadService.MarkAsFailed with
+        skipRedownload. RedownloadFailedDownloadService.Handle returns when
+        DownloadFailedEvent.SkipRedownload is true, so no EpisodeSearch or
+        SeasonSearch is queued. POST /history/failed/{id} does not pass that flag.
+        """
         session = await self._get_session()
-        async with session.get(
-            f"{self.url}/api/v3/queue",
-            params={"page": 1, "pageSize": 200},
+        async with session.delete(
+            f"{self.url}/api/v3/queue/{int(queue_id)}",
+            params={
+                "removeFromClient": "true" if remove_from_client else "false",
+                "blocklist": "true" if blocklist else "false",
+                "skipRedownload": "true" if skip_redownload else "false",
+            },
             headers=self.headers,
         ) as resp:
             resp.raise_for_status()
-            data = await resp.json()
-            if isinstance(data, list):
-                return data
-            if isinstance(data, dict):
-                return data.get("records", [])
-            return []
